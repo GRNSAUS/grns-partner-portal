@@ -75,7 +75,12 @@ document.addEventListener("click", (e) => {
   const el = e.target.closest("[data-act]");
   if (!el || !actions[el.dataset.act]) return;
   e.preventDefault();
-  Promise.resolve(actions[el.dataset.act](el, e)).catch((err) => toast(err.message, "bad"));
+  if (el.dataset.busy) return; // ignore double clicks while the action runs
+  el.dataset.busy = "1";
+  if (el.tagName === "BUTTON") el.disabled = true;
+  Promise.resolve(actions[el.dataset.act](el, e))
+    .catch((err) => toast(err.message, "bad"))
+    .finally(() => { delete el.dataset.busy; if (el.isConnected && el.tagName === "BUTTON") el.disabled = false; });
 });
 document.addEventListener("submit", (e) => {
   const f = e.target.closest("form[data-form]");
@@ -98,18 +103,27 @@ window.addEventListener("hashchange", () => route());
 
 async function loadRole() {
   if (state.role) return;
+  // Throw on errors (don't cache "no access" because of a network blip).
   const adm = await sb.from("admins").select("user_id").eq("user_id", state.user.id).maybeSingle();
+  if (adm.error) throw new Error(adm.error.message);
   if (adm.data) { state.role = "admin"; return; }
   const c = await sb.from("creators").select("id").eq("user_id", state.user.id).maybeSingle();
+  if (c.error) throw new Error(c.error.message);
   if (c.data) { state.role = "creator"; state.creatorId = c.data.id; return; }
   state.role = "none";
 }
 
+let routeSeq = 0;
 async function route() {
   tip.hidden = true;
   chartRedraw = null;
   if (!state.user) return renderLogin();
-  await loadRole();
+  const seq = ++routeSeq;
+  try { await loadRole(); } catch (err) {
+    app.innerHTML = `<div class="login"><div class="box"><div class="brand">GRNS <span>Partners</span></div><p class="err">Couldn't connect: ${esc(err.message)}</p><button class="btn primary" onclick="location.reload()">Try again</button></div></div>`;
+    return;
+  }
+  if (seq !== routeSeq) return;
   const parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
   try {
     if (parts[0] === "invoice" && parts[1]) return await renderInvoice(parts[1]);
@@ -213,34 +227,57 @@ async function loadCreatorBundle(cid, { asCreator = false } = {}) {
     invoice: visibleInvoices.find((i) => i.agreement_id === p.agreement.id && i.period_start === p.period.start && i.period_end === p.period.end && i.status !== "void"),
   }));
   const current = B.currentAgreement(agreements, today);
-  const currentPeriod = periods.find((p) => p.period.current && (!current || p.agreement.id === current.id)) ?? periods.find((p) => p.period.current);
-  const periodTotals = currentPeriod
-    ? await sb.rpc("creator_ad_totals", { p_creator: cid, p_from: currentPeriod.period.start, p_to: currentPeriod.period.end }).then(must)
+  const now = B.cycleNow(current, spendByDate, today); // the cycle running today
+  const periodTotals = now
+    ? await sb.rpc("creator_ad_totals", { p_creator: cid, p_from: now.period.start, p_to: now.period.end }).then(must)
     : [];
   return {
-    creator, agreements, ads, daily: daily ?? [], spendByDate, invoices: visibleInvoices, periods, current, currentPeriod, today,
+    creator, agreements, ads, daily: daily ?? [], spendByDate, invoices: visibleInvoices, periods, current, now, today,
     life: Object.fromEntries((life ?? []).map((t) => [t.ad_id, t])),
     periodTotals: Object.fromEntries((periodTotals ?? []).map((t) => [t.ad_id, t])),
   };
 }
 
-// Next amount the creator is owed: oldest unpaid issued invoice, else the current period's estimate.
+const rowLabel = (p) => (p.kind === "final" ? "Final ad spend share" : `For ${fmtRange(p.period.start, p.period.end)}`);
+const byInvoiceDate = (x, y) => (x.invoiceDate < y.invoiceDate ? -1 : x.invoiceDate > y.invoiceDate ? 1 : 0);
+const readyToInvoice = (b) => b.periods.filter((p) => p.ready && !p.invoice && !p.settled && p.total > 0);
+
+// Next amount the creator is owed: oldest unpaid issued invoice, else oldest cycle ready to invoice,
+// else the next upcoming invoice (an estimate while its ad spend is still adding up).
 function nextPayment(b) {
   const unpaid = b.invoices.filter((i) => i.status === "issued").sort((x, y) => (x.due_date < y.due_date ? -1 : 1));
   if (unpaid.length) return { amount: unpaid[0].total, due: unpaid[0].due_date, label: `Invoice ${unpaid[0].number}`, estimate: false };
-  const ready = b.periods.filter((p) => p.period.complete && !p.invoice && !p.settled && p.total > 0).sort((x, y) => (x.period.end < y.period.end ? -1 : 1));
-  if (ready.length) return { amount: ready[0].total, due: ready[0].dueDate, label: `For ${fmtRange(ready[0].period.start, ready[0].period.end)}`, estimate: false };
-  if (b.currentPeriod) return { amount: b.currentPeriod.total, due: b.currentPeriod.dueDate, label: "Estimate for this period so far", estimate: true };
+  const ready = readyToInvoice(b).sort(byInvoiceDate);
+  if (ready.length) return { amount: ready[0].total, due: ready[0].dueDate, label: rowLabel(ready[0]), estimate: false };
+  const upcoming = b.periods.filter((p) => !p.ready && !p.settled && p.total > 0).sort(byInvoiceDate);
+  if (upcoming.length) {
+    const u = upcoming[0];
+    return { amount: u.total, due: u.dueDate, label: u.lines.some((l) => l.kind === "spend") ? "Estimate, ad spend still adding up" : rowLabel(u), estimate: true };
+  }
   return null;
 }
 
 function earningsSummary(ag) {
   if (!ag) return "No terms yet";
   const parts = [];
-  const per = { month: "month", week: "week", one_off: "one-off" }[ag.usage_fee_period];
-  if (Number(ag.usage_fee) > 0 && per) parts.push(ag.usage_fee_period === "one_off" ? `${money0(ag.usage_fee)} usage fee` : `${money0(ag.usage_fee)}/${per}`);
+  const per = { month: ag.billing_anchor === "every_30_days" ? "30 days" : "month", week: "week", one_off: "one-off" }[ag.usage_fee_period];
+  if (Number(ag.usage_fee) > 0 && per) parts.push(ag.usage_fee_period === "one_off" ? `${money0(ag.usage_fee)} usage fee` : `${money0(ag.usage_fee)} every ${per === "month" ? "month" : per}`.replace("every 30 days", "per 30 days"));
   if (Number(ag.spend_pct) > 0) parts.push(`${pct(ag.spend_pct)} of ad spend`);
   return parts.join(" + ") || "No usage fee";
+}
+
+// Friendly ad name for creators: admin label, else the Meta name without file extensions / "Copy" / version tags.
+function adName(a) {
+  if (a.label) return a.label;
+  const n = String(a.ad_name ?? "")
+    .replace(/\.(mov|mp4|m4v|jpg|jpeg|png)\b/gi, "")
+    .replace(/\s*[–-]\s*copy(\s*\d+)?\b/gi, "")
+    .replace(/\s*\(\d+\)/g, "")
+    .replace(/\s*-\s*T\b/g, "")
+    .replace(/_/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  return n ? n[0].toUpperCase() + n.slice(1) : "Partnership ad";
 }
 
 // ------------------------------------------------------------------ chart
@@ -303,19 +340,32 @@ function drawChart(el, series) {
 }
 
 // ------------------------------------------------------------------ creator views (shared with admin preview)
+const perthDate = (ts) => (ts ? new Intl.DateTimeFormat("en-CA", { timeZone: "Australia/Perth" }).format(new Date(ts)) : "");
+
+function billingDescription(ag) {
+  if (ag.billing_anchor === "every_30_days") return `Every 30 days from ${fmtShort(ag.start_date)}`;
+  if (ag.billing_anchor === "calendar_month") return "Calendar months";
+  return `Monthly from the ${ordinal(B.toDate(ag.start_date).getUTCDate())}`;
+}
+
 function termsList(ag, creator) {
   if (!ag) return `<p class="muted">Your terms haven't been added yet.</p>`;
-  const per = { month: "month", week: "week", one_off: "one-off", none: "" }[ag.usage_fee_period];
-  const fee = Number(ag.usage_fee) > 0 && ag.usage_fee_period !== "none" ? (ag.usage_fee_period === "one_off" ? `${money(ag.usage_fee)} one-off` : `${money(ag.usage_fee)} / ${per}`) : "None";
-  const day = B.toDate(ag.start_date).getUTCDate();
+  const per = { month: ag.billing_anchor === "every_30_days" ? "30 days" : "month", week: "week", one_off: "one-off", none: "" }[ag.usage_fee_period];
+  const fee = Number(ag.usage_fee) > 0 && ag.usage_fee_period !== "none" ? (ag.usage_fee_period === "one_off" ? `${money(ag.usage_fee)} one-off` : `${money(ag.usage_fee)} per ${per}`) : "None";
+  const share = Number(ag.spend_pct) > 0;
+  const terms = Number(ag.payment_terms_days) || 0;
+  const paid = ag.usage_timing === "advance"
+    ? `Usage fee at the start of each cycle${share ? ", ad spend share the cycle after" : ""}${terms ? `, within ${terms} days` : ""}`
+    : `${terms} days after each cycle ends`;
+  const future = ag.start_date > B.todayPerth();
   return `<dl class="terms">
       <dt>Usage fee</dt><dd>${fee}</dd>
-      <dt>Share of ad spend</dt><dd>${Number(ag.spend_pct) > 0 ? pct(ag.spend_pct) : "None"}</dd>
+      <dt>Share of ad spend</dt><dd>${share ? pct(ag.spend_pct) : "None"}</dd>
       ${Number(ag.content_fee) > 0 ? `<dt>Content fee</dt><dd>${money(ag.content_fee)}</dd>` : ""}
-      <dt>Started</dt><dd>${fmtDate(ag.start_date)}</dd>
+      <dt>${future ? "Starts" : "Started"}</dt><dd>${fmtDate(ag.start_date)}</dd>
       <dt>Ends</dt><dd>${ag.end_date ? fmtDate(ag.end_date) : "Ongoing"}</dd>
-      <dt>Billing</dt><dd>${ag.billing_anchor === "calendar_month" ? "Calendar months" : `Monthly from the ${ordinal(day)}`}</dd>
-      <dt>Paid</dt><dd>${ag.payment_terms_days} days after period ends</dd>
+      <dt>Billing</dt><dd>${billingDescription(ag)}</dd>
+      <dt>Paid</dt><dd>${paid}</dd>
       <dt>GST</dt><dd>${creator.gst_registered ? "Added (10%)" : "Not registered"}</dd>
     </dl>
     ${ag.notes ? `<p class="small muted" style="margin-top:14px;white-space:pre-line">${esc(ag.notes)}</p>` : ""}
@@ -323,18 +373,19 @@ function termsList(ag, creator) {
 }
 
 function creatorOverview(b) {
-  const cp = b.currentPeriod;
+  const now = b.now;
   const lifetime = b.daily.reduce((s, d) => s + Number(d.spend), 0);
   const firstDay = b.daily.find((d) => Number(d.spend) > 0)?.date;
   const np = nextPayment(b);
   const synced = b.ads.reduce((m, a) => (a.synced_at > m ? a.synced_at : m), "");
   const active = b.ads.filter((a) => a.effective_status === "ACTIVE").length;
+  const notStarted = b.current && b.current.start_date > b.today;
   return `
     <div class="grid tiles">
-      <div class="tile"><div class="label">Ad Spend This Period</div><div class="value">${money0(cp?.spend ?? 0)}</div>
-        <div class="sub">${cp ? fmtRange(cp.period.start, cp.period.end) : "No billing period running"}</div></div>
-      <div class="tile"><div class="label">Your Earnings This Period</div><div class="value">${money0(cp?.subtotal ?? 0)}</div>
-        <div class="sub">${esc(earningsSummary(b.current))}${b.creator.gst_registered ? ", plus GST" : ""}</div></div>
+      <div class="tile"><div class="label">Ad Spend This Cycle</div><div class="value">${money0(now?.spend ?? 0)}</div>
+        <div class="sub">${now ? fmtRange(now.period.start, now.period.end) : notStarted ? `Starts ${fmtDate(b.current.start_date)}` : "No cycle running"}</div></div>
+      <div class="tile"><div class="label">Your Earnings This Cycle</div><div class="value">${money0(now?.total ?? 0)}</div>
+        <div class="sub">${now ? `${money0(now.usage)} usage${Number(b.current?.spend_pct) > 0 ? ` + ${money(now.share)} ad spend share so far` : ""}` : esc(earningsSummary(b.current))}${b.creator.gst_registered ? ", plus GST" : ""}</div></div>
       <div class="tile hero"><div class="label">Next Payment</div><div class="value">${np ? money(np.amount) : "None"}</div>
         <div class="sub">${np ? `${esc(np.label)}. Due ${fmtDate(np.due)}` : "Nothing owed right now"}</div></div>
       <div class="tile"><div class="label">Lifetime Ad Spend</div><div class="value">${money0(lifetime)}</div>
@@ -344,8 +395,8 @@ function creatorOverview(b) {
       <div class="card">
         <div class="card-head"><div><h2>Daily Ad Spend</h2><p class="small muted">Updated daily from Meta${synced ? `. Last update ${fmtWhen(synced)}` : ""}</p></div>
           <div class="seg" role="tablist">
-            ${cp ? `<button data-act="range" data-range="period" class="on">This period</button>` : ""}
-            <button data-act="range" data-range="30" class="${cp ? "" : "on"}">30 days</button>
+            ${now ? `<button data-act="range" data-range="period" class="on">This cycle</button>` : ""}
+            <button data-act="range" data-range="30" class="${now ? "" : "on"}">30 days</button>
             <button data-act="range" data-range="90">90 days</button>
           </div></div>
         <div class="chart" id="spend-chart"></div>
@@ -358,10 +409,10 @@ function creatorOverview(b) {
 function mountOverviewChart(b) {
   const el = document.getElementById("spend-chart");
   if (!el) return;
-  let range = b.currentPeriod ? "period" : "30";
+  let range = b.now ? "period" : "30";
   const draw = () => {
     let start, end = b.today;
-    if (range === "period" && b.currentPeriod) { start = b.currentPeriod.period.start; end = b.currentPeriod.period.end < b.today ? b.currentPeriod.period.end : b.today; }
+    if (range === "period" && b.now) { start = b.now.period.start; end = b.now.period.end < b.today ? b.now.period.end : b.today; }
     else start = B.addDays(b.today, -(Number(range) - 1));
     const series = B.dailySeries(b.daily, start, end);
     drawChart(el, series);
@@ -381,54 +432,64 @@ function creatorAdsTable(b, { admin = false } = {}) {
   const rows = [...b.ads].sort((x, y) => (Number(b.life[y.ad_id]?.spend) || 0) - (Number(b.life[x.ad_id]?.spend) || 0));
   if (!rows.length) return `<div class="empty">No ads linked yet. ${admin ? "Assign ads from the Meta Ads page." : "They'll show here once your first ad goes live."}</div>`;
   return `<div class="table-wrap"><table>
-    <thead><tr><th></th><th>Ad</th><th>Status</th><th class="r">Spend this period</th><th class="r">Lifetime spend</th><th class="r">Impressions</th><th class="r">Link clicks</th>${admin ? "<th>Label shown to creator</th><th></th>" : ""}</tr></thead>
+    <thead><tr><th></th><th>Ad</th><th>Status</th><th class="r">Spend this cycle</th><th class="r">Lifetime spend</th><th class="r">Impressions</th><th class="r">Link clicks</th>${admin ? "<th>Name shown to creator</th><th></th>" : ""}</tr></thead>
     <tbody>${rows.map((a) => {
       const l = b.life[a.ad_id] ?? {}, p = b.periodTotals[a.ad_id] ?? {};
       return `<tr>
         <td>${a.thumbnail_url ? `<img class="thumb" src="${esc(a.thumbnail_url)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : `<div class="thumb"></div>`}</td>
-        <td><div class="ad-name" title="${esc(a.ad_name)}">${esc(a.label || a.ad_name)}</div><div class="small muted">Live since ${fmtDate(a.created_time?.slice(0, 10))}</div></td>
+        <td><div class="ad-name" ${admin ? `title="Meta name: ${esc(a.ad_name)}"` : ""}>${esc(adName(a))}</div><div class="small muted">Live since ${fmtDate(perthDate(a.created_time))}</div></td>
         <td>${statusPill(a.effective_status)}</td>
         <td class="r">${money(p.spend)}</td><td class="r">${money(l.spend)}</td><td class="r">${int(l.impressions)}</td><td class="r">${int(l.link_clicks)}</td>
-        ${admin ? `<td><input type="text" value="${esc(a.label ?? "")}" placeholder="${esc(a.ad_name)}" data-change="label" data-ad="${a.ad_id}" style="min-width:180px"></td>
-          <td><button class="btn sm" data-act="unassign" data-ad="${a.ad_id}">Unassign</button></td>` : ""}
+        ${admin ? `<td><input type="text" value="${esc(a.label ?? "")}" placeholder="${esc(adName({ ad_name: a.ad_name }))}" data-change="label" data-ad="${esc(a.ad_id)}" style="min-width:180px"></td>
+          <td><button class="btn sm" data-act="unassign" data-ad="${esc(a.ad_id)}">Unassign</button></td>` : ""}
       </tr>`;
     }).join("")}</tbody></table></div>`;
 }
 
-function periodStatus(p, admin) {
+// Has Meta spend been synced past the end of this row's ad spend window? (so the invoice isn't missing the last day)
+const waitingForSync = (p, syncedDate) => !!(p.spendWindow && p.lines.some((l) => l.kind === "spend") && (!syncedDate || syncedDate <= p.spendWindow.end));
+
+function periodStatus(p, admin, syncedDate) {
   const inv = p.invoice;
   if (inv?.status === "paid") return `<span class="pill good">Paid ${fmtShort(inv.paid_date)}</span>`;
   if (inv?.status === "issued") return `<span class="pill warn">Invoice ${esc(inv.number)}</span>`;
   if (inv?.status === "draft") return `<span class="pill">Draft ${esc(inv.number)}</span>`;
   if (p.settled) return `<span class="pill plain">Settled before portal</span>`;
-  if (p.period.current) return `<span class="pill plain">Running</span>`;
+  if (!p.ready) return `<span class="pill plain">${p.period.current ? "Running" : "Upcoming"}</span>`;
   if (p.total <= 0) return `<span class="pill plain">Nothing owed</span>`;
-  return admin ? `<span class="pill bad">Not invoiced</span>` : `<span class="pill plain">Being invoiced</span>`;
+  if (!admin) return `<span class="pill plain">Being invoiced</span>`;
+  return waitingForSync(p, syncedDate) ? `<span class="pill warn">Waiting for Meta sync</span>` : `<span class="pill bad">Not invoiced</span>`;
 }
 
-function periodsTable(b, { admin = false } = {}) {
+function periodsTable(b, { admin = false, syncedDate = null } = {}) {
   if (!b.periods.length) return `<div class="empty">${b.agreements.length ? "Billing starts on your agreement start date." : "No terms added yet."}</div>`;
   return `<div class="table-wrap"><table>
-    <thead><tr><th>Period</th><th class="r">Ad spend</th><th>Breakdown</th><th class="r">Subtotal</th><th class="r">GST</th><th class="r">Total</th><th>Due</th><th>Status</th>${admin ? "<th></th>" : ""}</tr></thead>
-    <tbody>${b.periods.map((p) => `<tr>
-      <td><b>${fmtRange(p.period.start, p.period.end)}</b>${p.period.current ? `<div class="small muted">Running, figures update daily</div>` : ""}</td>
-      <td class="r">${money(p.spend)}</td>
-      <td class="small">${p.lines.map((l) => `${esc(l.description)}: ${money(l.amount)}`).join("<br>") || `<span class="muted">Nothing this period</span>`}</td>
-      <td class="r">${money(p.subtotal)}</td><td class="r">${money(p.gst)}</td><td class="r"><b>${money(p.invoice?.total ?? p.total)}</b></td>
-      <td>${fmtDate(p.invoice?.due_date ?? p.dueDate)}</td>
-      <td>${periodStatus(p, admin)}</td>
-      ${admin ? `<td>${p.settled ? "" : !p.invoice && !p.period.current && p.total > 0
-        ? `<button class="btn sm primary" data-act="create-invoice" data-ag="${p.agreement.id}" data-start="${p.period.start}" data-end="${p.period.end}">Create invoice</button>`
-        : !p.invoice && p.period.current && p.total > 0
-          ? `<button class="btn sm" data-act="create-invoice" data-ag="${p.agreement.id}" data-start="${p.period.start}" data-end="${p.period.end}" data-early="1">Invoice early</button>` : ""}</td>` : ""}
-    </tr>`).join("")}</tbody></table></div>`;
+    <thead><tr><th>Cycle</th><th class="r">Ad spend counted</th><th>Breakdown</th><th class="r">Subtotal</th><th class="r">GST</th><th class="r">Total</th><th>Due</th><th>Status</th>${admin ? "<th></th>" : ""}</tr></thead>
+    <tbody>${b.periods.map((p) => {
+      const inv = p.invoice;
+      const lines = inv ? inv.lines : p.lines;
+      const w = p.spendWindow;
+      const winNote = w && (w.start !== p.period.start || w.end !== p.period.end) ? `<div class="small muted">${fmtRange(w.start, w.end)}</div>` : "";
+      const canInvoice = admin && p.ready && !inv && !p.settled && p.total > 0;
+      return `<tr>
+      <td><b>${p.kind === "final" ? "Final ad spend share" : fmtRange(p.period.start, p.period.end)}</b>
+        ${!p.ready ? `<div class="small muted">${p.period.current ? "Running, figures update daily" : "Upcoming, estimate so far"}</div>` : p.period.current ? `<div class="small muted">Current cycle</div>` : ""}</td>
+      <td class="r">${w ? `${money(p.spend)}${winNote}` : `<span class="muted">None yet</span>`}</td>
+      <td class="small">${lines.map((l) => `${esc(l.description)}: ${money(l.amount)}`).join("<br>") || `<span class="muted">Nothing this cycle</span>`}</td>
+      <td class="r">${money(inv ? inv.subtotal : p.subtotal)}</td><td class="r">${money(inv ? inv.gst : p.gst)}</td><td class="r"><b>${money(inv ? inv.total : p.total)}</b></td>
+      <td>${fmtDate(inv?.due_date ?? p.dueDate)}</td>
+      <td>${periodStatus(p, admin, syncedDate)}</td>
+      ${admin ? `<td>${canInvoice && !waitingForSync(p, syncedDate)
+        ? `<button class="btn sm primary" data-act="create-invoice" data-ag="${p.agreement.id}" data-start="${p.period.start}" data-end="${p.period.end}">Create invoice</button>` : ""}</td>` : ""}
+    </tr>`;
+    }).join("")}</tbody></table></div>`;
 }
 
 function invoicesTable(b, { admin = false } = {}) {
   if (!b.invoices.length) return `<div class="empty">No invoices yet.</div>`;
   const pill = (i) => ({ draft: `<span class="pill">Draft</span>`, issued: `<span class="pill warn">Awaiting payment</span>`, paid: `<span class="pill good">Paid ${fmtShort(i.paid_date)}</span>`, void: `<span class="pill plain">Void</span>` }[i.status]);
   return `<div class="table-wrap"><table>
-    <thead><tr><th>Invoice</th><th>Period</th><th class="r">Total</th><th>Issued</th><th>Due</th><th>Status</th><th></th></tr></thead>
+    <thead><tr><th>Invoice</th><th>Cycle</th><th class="r">Total</th><th>Issued</th><th>Due</th><th>Status</th><th></th></tr></thead>
     <tbody>${b.invoices.map((i) => `<tr>
       <td><b>${esc(i.number)}</b></td><td>${fmtRange(i.period_start, i.period_end)}</td><td class="r">${money(i.total)}</td>
       <td>${fmtDate(i.issue_date) || `<span class="muted">Not yet</span>`}</td><td>${fmtDate(i.due_date)}</td><td>${pill(i)}</td>
@@ -446,7 +507,7 @@ function profileForm(c, formName) {
     <div class="form-grid">
       ${f("legal_name", "Legal or business name", "as it should appear on invoices", "text", true)}
       ${f("abn", "ABN", "11 digits")}
-      <label class="field" style="align-content:end"><span class="check"><input type="checkbox" name="gst_registered" ${c.gst_registered ? "checked" : ""}> Registered for GST</span></label>
+      <div class="field" style="align-content:end"><span class="small muted">GST: <b style="color:var(--ink)">${c.gst_registered ? "Registered" : "Not registered"}</b>. Tell the GRNS team if this changes.</span></div>
       <label class="field full">Address<textarea name="address">${esc(c.address ?? "")}</textarea></label>
       ${f("payment_email", "Email for remittances", "", "email", true)}
       ${f("bank_account_name", "Bank account name", "", "text", true)}
@@ -458,11 +519,13 @@ function profileForm(c, formName) {
 }
 
 async function renderCreatorPage(tab) {
+  const seq = routeSeq;
   const b = await loadCreatorBundle(state.creatorId, { asCreator: true });
+  if (seq !== routeSeq) return; // a newer page load started
   setActions({
     "save-profile": async (f, d) => {
       must(await sb.rpc("update_my_profile", { p: {
-        legal_name: d.legal_name, abn: d.abn.replace(/\s/g, ""), gst_registered: d.gst_registered, address: d.address,
+        legal_name: d.legal_name, abn: d.abn.replace(/\s/g, ""), address: d.address,
         payment_email: d.payment_email, bank_account_name: d.bank_account_name, bsb: d.bsb.replace(/\D/g, ""), account_number: d.account_number.replace(/\s/g, ""),
       } }));
       toast("Details saved", "good");
@@ -474,8 +537,8 @@ async function renderCreatorPage(tab) {
   if (tab === "ads") {
     body = head("Your Ads", "Every GRNS partnership ad running with your handle.") + `<div class="card">${creatorAdsTable(b)}</div>`;
   } else if (tab === "payments") {
-    body = head("Payments", "What you're owed each billing period and when it's paid.") +
-      `<div class="card"><div class="card-head"><h2>Billing Periods</h2></div>${periodsTable(b)}</div>
+    body = head("Payments", "What you're owed each cycle and when it's paid.") +
+      `<div class="card"><div class="card-head"><h2>Billing Cycles</h2></div>${periodsTable(b)}</div>
        <div class="card"><div class="card-head"><h2>Invoices</h2><p class="small muted">GRNS prepares these for you from your terms, so you don't need to send your own.</p></div>${invoicesTable(b)}</div>`;
   } else if (tab === "profile") {
     const missing = !b.creator.legal_name || !b.creator.bsb || !b.creator.account_number;
@@ -492,6 +555,7 @@ async function renderCreatorPage(tab) {
 
 // ------------------------------------------------------------------ admin: home
 async function renderAdminHome() {
+  const seq = routeSeq;
   const [creators, ads, invoices, runs] = await Promise.all([
     sb.from("creators").select("*").order("display_name").then(must),
     sb.from("meta_ads").select("ad_id,creator_id,effective_status,excluded").then(must),
@@ -499,6 +563,7 @@ async function renderAdminHome() {
     sb.from("sync_runs").select("*").order("started_at", { ascending: false }).limit(1).then(must),
   ]);
   const bundles = await Promise.all(creators.map((c) => loadCreatorBundle(c.id)));
+  if (seq !== routeSeq) return;
   const today = B.todayPerth();
   const monthStart = today.slice(0, 8) + "01";
   const rows = bundles.map((b) => {
@@ -508,9 +573,9 @@ async function renderAdminHome() {
     return { b, month, np, adsTotal: myAds.length, adsActive: myAds.filter((a) => a.effective_status === "ACTIVE").length };
   });
   const totalMonth = rows.reduce((s, r) => s + r.month, 0);
-  const owedPeriod = rows.reduce((s, r) => s + (r.b.currentPeriod?.total ?? 0), 0);
+  const readyRows = rows.flatMap((r) => readyToInvoice(r.b));
+  const readyTotal = readyRows.reduce((s, p) => s + p.total, 0);
   const outstanding = invoices.filter((i) => i.status === "issued");
-  const notInvoiced = rows.reduce((s, r) => s + r.b.periods.filter((p) => p.period.complete && !p.invoice && !p.settled && p.total > 0).length, 0);
   const unassigned = ads.filter((a) => !a.creator_id && !a.excluded).length;
   const run = runs[0];
 
@@ -537,8 +602,8 @@ async function renderAdminHome() {
       <div class="actions"><button class="btn primary" data-act="add-creator">Add creator</button></div></div>
     <div class="grid tiles">
       <div class="tile"><div class="label">Partner Ad Spend This Month</div><div class="value">${money0(totalMonth)}</div><div class="sub">${fmtShort(monthStart)} to today, assigned ads</div></div>
-      <div class="tile"><div class="label">Owed This Period</div><div class="value">${money0(owedPeriod)}</div><div class="sub">Running estimate, incl. GST</div></div>
-      <div class="tile hero"><div class="label">Awaiting Payment</div><div class="value">${money(outstanding.reduce((s, i) => s + Number(i.total), 0))}</div><div class="sub">${outstanding.length} issued invoice${outstanding.length === 1 ? "" : "s"}${notInvoiced ? `. ${notInvoiced} period${notInvoiced === 1 ? "" : "s"} not invoiced yet` : ""}</div></div>
+      <div class="tile ${readyRows.length ? "hero" : ""}"><div class="label">Ready To Invoice</div><div class="value">${money(readyTotal)}</div><div class="sub">${readyRows.length} cycle${readyRows.length === 1 ? "" : "s"} due, not invoiced yet</div></div>
+      <div class="tile"><div class="label">Awaiting Payment</div><div class="value">${money(outstanding.reduce((s, i) => s + Number(i.total), 0))}</div><div class="sub">${outstanding.length} issued invoice${outstanding.length === 1 ? "" : "s"}</div></div>
       <a class="tile" href="#/admin/ads" style="text-decoration:none"><div class="label">Unassigned Partnership Ads</div><div class="value">${unassigned}</div><div class="sub">Found in Meta, not linked to a creator</div></a>
     </div>
     <div class="card">
@@ -549,14 +614,14 @@ async function renderAdminHome() {
     <div class="card">
       <div class="card-head"><h2>Creators</h2></div>
       ${rows.length ? `<div class="table-wrap"><table>
-        <thead><tr><th>Creator</th><th>Status</th><th>Terms</th><th class="r">Ads</th><th class="r">Spend this month</th><th class="r">This period</th><th>Next payment</th><th>Login</th></tr></thead>
+        <thead><tr><th>Creator</th><th>Status</th><th>Terms</th><th class="r">Ads</th><th class="r">Spend this month</th><th class="r">Ready to invoice</th><th>Next payment</th><th>Login</th></tr></thead>
         <tbody>${rows.map(({ b, month, np, adsTotal, adsActive }) => `<tr class="link" data-act="open" data-href="#/admin/creator/${b.creator.id}">
           <td><b>${esc(b.creator.display_name)}</b>${b.creator.handle ? `<div class="small muted">${esc(b.creator.handle)}</div>` : ""}</td>
           <td>${creatorStatusPill(b.creator.status)}</td>
           <td class="small">${b.current ? esc(earningsSummary(b.current)) : `<span class="pill bad">No terms</span>`}</td>
           <td class="r">${adsActive}/${adsTotal}</td>
           <td class="r">${money(month)}</td>
-          <td class="r">${money(b.currentPeriod?.total ?? 0)}</td>
+          <td class="r">${(() => { const r = readyToInvoice(b); return r.length ? `<b>${money(r.reduce((s, p) => s + p.total, 0))}</b>` : `<span class="muted">${money(0)}</span>`; })()}</td>
           <td class="small">${np ? `${money(np.amount)}<div class="muted">${np.estimate ? "est. " : ""}due ${fmtShort(np.due)}</div>` : `<span class="muted">None</span>`}</td>
           <td>${b.creator.user_id ? `<span class="pill good">Set up</span>` : `<span class="pill">Not yet</span>`}</td>
         </tr>`).join("")}</tbody></table></div>` : `<div class="empty">No creators yet. Add your first one.</div>`}
@@ -573,11 +638,13 @@ async function renderAdminHome() {
 
 // ------------------------------------------------------------------ admin: Meta ads pool
 async function renderAdminAds(filter) {
+  const seq = routeSeq;
   const [ads, creators, totals] = await Promise.all([
     sb.from("meta_ads").select("*").order("created_time", { ascending: false }).then(must),
     sb.from("creators").select("id,display_name,meta_adset_ids").order("display_name").then(must),
     sb.rpc("ad_spend_totals", {}).then(must),
   ]);
+  if (seq !== routeSeq) return;
   const byId = Object.fromEntries(creators.map((c) => [c.id, c]));
   const keep = {
     unassigned: (a) => !a.creator_id && !a.excluded,
@@ -616,19 +683,19 @@ async function renderAdminAds(filter) {
       if (!creatorId) throw new Error("Choose a creator first.");
       const adsetId = btn.dataset.adset;
       const ids = groups.get(adsetId || "none").ads.map((a) => a.ad_id);
-      must(await sb.from("meta_ads").update({ creator_id: creatorId, excluded: false, assigned_at: new Date().toISOString() }).in("ad_id", ids));
+      must(await sb.from("meta_ads").update({ creator_id: creatorId, excluded: false, manual_assignment: true, assigned_at: new Date().toISOString() }).in("ad_id", ids));
       if (box.querySelector("input[type=checkbox]")?.checked && adsetId) await setAdsetRule(adsetId, creatorId);
       toast(`${ids.length} ads assigned to ${byId[creatorId].display_name}`, "good");
       route();
     },
     "exclude-group": async (btn) => {
       const ids = groups.get(btn.dataset.adset || "none").ads.map((a) => a.ad_id);
-      must(await sb.from("meta_ads").update({ excluded: btn.dataset.undo !== "1" }).in("ad_id", ids));
+      must(await sb.from("meta_ads").update({ excluded: btn.dataset.undo !== "1", manual_assignment: true }).in("ad_id", ids));
       route();
     },
     "assign-ad": async (sel) => {
       const creatorId = sel.value || null;
-      must(await sb.from("meta_ads").update({ creator_id: creatorId, assigned_at: creatorId ? new Date().toISOString() : null, ...(creatorId ? { excluded: false } : {}) }).eq("ad_id", sel.dataset.ad));
+      must(await sb.from("meta_ads").update({ creator_id: creatorId, manual_assignment: true, assigned_at: creatorId ? new Date().toISOString() : null, ...(creatorId ? { excluded: false } : {}) }).eq("ad_id", sel.dataset.ad));
       toast(creatorId ? `Assigned to ${byId[creatorId].display_name}` : "Unassigned", "good");
     },
   });
@@ -650,59 +717,88 @@ async function renderAdminAds(filter) {
       </div>
       <div class="table-wrap" style="margin:0;padding:0"><table><tbody>${g.ads.map((a) => `<tr>
         <td style="width:60px">${a.thumbnail_url ? `<img class="thumb" src="${esc(a.thumbnail_url)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : `<div class="thumb"></div>`}</td>
-        <td><div class="ad-name" title="${esc(a.ad_name)}">${esc(a.ad_name)}</div><div class="small muted">Ad ${esc(a.ad_id)} · created ${fmtDate(a.created_time?.slice(0, 10))}</div></td>
+        <td><div class="ad-name" title="${esc(a.ad_name)}">${esc(a.ad_name)}</div><div class="small muted">Shown to creator as "${esc(adName(a))}" · created ${fmtDate(perthDate(a.created_time))}</div></td>
         <td>${statusPill(a.effective_status)}</td>
         <td class="r">${money(totals[a.ad_id] ?? 0)}</td>
-        <td style="width:200px"><select data-change="assign-ad" data-ad="${a.ad_id}">${options(a.creator_id)}</select></td>
+        <td style="width:200px"><select data-change="assign-ad" data-ad="${esc(a.ad_id)}">${options(a.creator_id)}</select></td>
       </tr>`).join("")}</tbody></table></div>
     </div>`).join("") : ads.length ? `<div class="card"><div class="empty">Nothing here.</div></div>` : ""}`, "ads");
 }
 
 // ------------------------------------------------------------------ admin: creator detail
-function agreementForm(ag, creatorId) {
-  const a = ag ?? { title: "Partnership ads agreement", usage_fee: 0, usage_fee_period: "month", spend_pct: 0, content_fee: 0, billing_anchor: "start_date", payment_terms_days: 14 };
-  const sel = (name, opts) => `<select name="${name}">${opts.map(([v, l]) => `<option value="${v}" ${a[name] === v ? "selected" : ""}>${l}</option>`).join("")}</select>`;
+function agreementForm(ag, creatorId, locked = false) {
+  const a = ag ?? { title: "Partnership ads agreement", usage_fee: 0, usage_fee_period: "month", spend_pct: 0, content_fee: 0, billing_anchor: "every_30_days", usage_timing: "advance", payment_terms_days: 0 };
+  const dis = locked ? "disabled" : "";
+  const sel = (name, opts, lock = false) => `<select name="${name}" ${lock ? dis : ""}>${opts.map(([v, l]) => `<option value="${v}" ${a[name] === v ? "selected" : ""}>${l}</option>`).join("")}</select>`;
   return `<form class="form" data-form="save-agreement" style="margin-top:16px">
     <input type="hidden" name="id" value="${ag?.id ?? ""}"><input type="hidden" name="creator_id" value="${creatorId}">
+    ${locked ? `<div class="notice">Invoices exist for these terms, so the start date and billing setup are locked. If the deal changes, set an end date here and add new terms.</div>` : ""}
     <div class="form-grid">
       <label class="field full">Title<input type="text" name="title" value="${esc(a.title)}"></label>
-      <label class="field">Start date<input type="date" name="start_date" value="${a.start_date ?? ""}" required></label>
+      <label class="field">Start date <span class="hint">usage start</span><input type="date" name="start_date" value="${a.start_date ?? ""}" required ${dis}></label>
       <label class="field">End date <span class="hint">leave empty if ongoing</span><input type="date" name="end_date" value="${a.end_date ?? ""}"></label>
+      <label class="field full">Billing cycles${sel("billing_anchor", [["every_30_days", "Every 30 days from the start date"], ["start_date", "Monthly from the start date (e.g. 16th to 15th)"], ["calendar_month", "Calendar months (first month prorated)"]], true)}</label>
       <label class="field">Usage fee (ex GST)<input type="number" step="0.01" min="0" name="usage_fee" value="${a.usage_fee}"></label>
-      <label class="field">Charged${sel("usage_fee_period", [["month", "Per month"], ["week", "Per week"], ["one_off", "One-off"], ["none", "No usage fee"]])}</label>
-      <label class="field">% of ad spend<input type="number" step="0.001" min="0" max="100" name="spend_pct" value="${a.spend_pct}"></label>
-      <label class="field">Payment terms (days after period ends)<input type="number" min="0" name="payment_terms_days" value="${a.payment_terms_days}"></label>
+      <label class="field">Charged${sel("usage_fee_period", [["month", "Per cycle"], ["week", "Per week"], ["one_off", "One-off"], ["none", "No usage fee"]])}</label>
+      <label class="field">Usage fee paid${sel("usage_timing", [["advance", "Upfront, at the start of each cycle"], ["arrears", "At the end of each cycle"]], true)}</label>
+      <label class="field">% of ad spend <span class="hint">always paid for the cycle just finished</span><input type="number" step="0.001" min="0" max="100" name="spend_pct" value="${a.spend_pct}"></label>
+      <label class="field">Payment terms <span class="hint">days after the invoice date</span><input type="number" min="0" name="payment_terms_days" value="${a.payment_terms_days}"></label>
       <label class="field">Content fee (one-off, ex GST)<input type="number" step="0.01" min="0" name="content_fee" value="${a.content_fee}"></label>
-      <label class="field">Content fee billed in period containing <span class="hint">defaults to start</span><input type="date" name="content_fee_date" value="${a.content_fee_date ?? ""}"></label>
-      <label class="field full">Billed in the portal from <span class="hint">optional. Periods ending before this date count as already paid outside the portal</span><input type="date" name="billed_from" value="${a.billed_from ?? ""}"></label>
-      <label class="field full">Billing periods${sel("billing_anchor", [["start_date", "Monthly from the start date (e.g. 16th to 15th)"], ["calendar_month", "Calendar months (first month prorated)"]])}</label>
+      <label class="field">Content fee billed in cycle containing <span class="hint">defaults to start</span><input type="date" name="content_fee_date" value="${a.content_fee_date ?? ""}"></label>
+      <label class="field">Billed in the portal from <span class="hint">optional, a cycle start date. Earlier cycles count as already paid</span><input type="date" name="billed_from" value="${a.billed_from ?? ""}"></label>
       <label class="field full">Notes <span class="hint">the creator can see these</span><textarea name="notes">${esc(a.notes ?? "")}</textarea></label>
     </div>
     <div class="actions"><button class="btn primary" type="submit">${ag ? "Save changes" : "Add terms"}</button>
-      ${ag ? `<button class="btn danger" type="button" data-act="delete-agreement" data-id="${ag.id}">Delete these terms</button>` : ""}</div>
+      ${ag && !locked ? `<button class="btn danger" type="button" data-act="delete-agreement" data-id="${ag.id}">Delete these terms</button>` : ""}</div>
   </form>`;
 }
 
 async function renderAdminCreator(id, tab) {
-  const [b, settings] = await Promise.all([loadCreatorBundle(id), loadSettings()]);
+  const seq = routeSeq;
+  const [b, settings, lastSync] = await Promise.all([
+    loadCreatorBundle(id, { asCreator: tab === "dashboard" }), // the preview shows exactly what the creator sees
+    loadSettings(),
+    sb.from("sync_runs").select("finished_at").is("error", null).not("finished_at", "is", null).order("finished_at", { ascending: false }).limit(1).then(must),
+  ]);
+  if (seq !== routeSeq) return;
   const c = b.creator;
   const base = `#/admin/creator/${id}`;
+  const syncedDate = lastSync[0] ? perthDate(lastSync[0].finished_at) : null;
+  const invoicesFor = (agId) => b.invoices.filter((i) => i.agreement_id === agId && i.status !== "void");
 
   setActions({
     "save-agreement": async (f, d) => {
+      const existing = d.id ? b.agreements.find((x) => x.id === d.id) : null;
+      const locked = existing && invoicesFor(existing.id).length > 0;
       const row = {
-        creator_id: d.creator_id, title: d.title || "Partnership ads agreement", start_date: d.start_date, end_date: val(d.end_date),
+        creator_id: d.creator_id, title: d.title || "Partnership ads agreement",
+        start_date: locked ? existing.start_date : d.start_date, end_date: val(d.end_date),
+        billing_anchor: locked ? existing.billing_anchor : d.billing_anchor, usage_timing: locked ? existing.usage_timing : d.usage_timing,
         usage_fee: Number(d.usage_fee) || 0, usage_fee_period: d.usage_fee_period, spend_pct: Number(d.spend_pct) || 0,
-        content_fee: Number(d.content_fee) || 0, content_fee_date: val(d.content_fee_date), billing_anchor: d.billing_anchor,
+        content_fee: Number(d.content_fee) || 0, content_fee_date: val(d.content_fee_date),
         payment_terms_days: Number(d.payment_terms_days) || 0, notes: val(d.notes), billed_from: val(d.billed_from),
       };
       if (row.end_date && row.end_date < row.start_date) throw new Error("End date is before the start date.");
-      must(d.id ? await sb.from("agreements").update(row).eq("id", d.id) : await sb.from("agreements").insert(row));
+      const clash = b.agreements.find((x) => x.id !== d.id && B.overlaps(x, row));
+      if (clash) throw new Error(`These dates overlap "${clash.title}" (${fmtDate(clash.start_date)} to ${clash.end_date ? fmtDate(clash.end_date) : "ongoing"}). Set an end date on those terms first, so nothing is charged twice.`);
+      if (row.content_fee > 0 && row.content_fee_date && (row.content_fee_date < row.start_date || (row.end_date && row.content_fee_date > row.end_date)))
+        throw new Error("The content fee date must fall between the start and end dates.");
+      if (row.billed_from) {
+        const starts = B.billingPeriods(row, row.billed_from).map((p) => p.start);
+        if (!starts.includes(row.billed_from)) throw new Error(`"Billed in the portal from" must be the first day of a cycle. The cycle around then starts ${fmtDate(starts[starts.length - 1] ?? row.start_date)}.`);
+      }
+      if (locked && row.end_date) {
+        const lastInvoiced = invoicesFor(existing.id).reduce((m, i) => (i.period_end > m ? i.period_end : m), "");
+        if (row.end_date < lastInvoiced) throw new Error(`Cycles up to ${fmtDate(lastInvoiced)} are already invoiced, so the end date can't be earlier than that.`);
+      }
+      const res = d.id ? await sb.from("agreements").update(row).eq("id", d.id) : await sb.from("agreements").insert(row);
+      if (res.error) throw new Error(/no_overlap/.test(res.error.message) ? "These dates overlap other terms for this creator. Set an end date on the old terms first." : res.error.message);
       toast("Terms saved", "good");
       route();
     },
     "delete-agreement": async (btn) => {
-      if (!(await confirmDialog("Delete these terms? Invoices already created stay, but periods for these terms disappear.", "Delete"))) return;
+      if (invoicesFor(btn.dataset.id).length) throw new Error("These terms have invoices, so they can't be deleted. Set an end date instead.");
+      if (!(await confirmDialog("Delete these terms? Their billing cycles disappear from the portal.", "Delete"))) return;
       must(await sb.from("agreements").delete().eq("id", btn.dataset.id));
       route();
     },
@@ -711,7 +807,7 @@ async function renderAdminCreator(id, tab) {
       toast("Label saved", "good");
     },
     unassign: async (btn) => {
-      must(await sb.from("meta_ads").update({ creator_id: null, assigned_at: null }).eq("ad_id", btn.dataset.ad));
+      must(await sb.from("meta_ads").update({ creator_id: null, assigned_at: null, manual_assignment: true }).eq("ad_id", btn.dataset.ad));
       route();
     },
     "save-rules": async (f, d) => {
@@ -736,6 +832,12 @@ async function renderAdminCreator(id, tab) {
       showInvite(r.email, c.display_name);
     },
     "show-invite": () => showInvite(c.email, c.display_name),
+    "remove-login": async () => {
+      if (!(await confirmDialog(`Turn off ${c.display_name}'s login? They're signed out everywhere and can't get back in until you create a login again. Their data and invoices stay.`, "Turn off login"))) return;
+      await callFn("admin-users", { action: "remove_login", creator_id: id });
+      toast("Login turned off", "good");
+      route();
+    },
     "delete-creator": async () => {
       if (b.invoices.length) throw new Error("This creator has invoices, so set their status to Ended instead of deleting.");
       if (!(await confirmDialog(`Delete ${c.display_name}? Their ads go back to the unassigned pool.`, "Delete"))) return;
@@ -744,8 +846,9 @@ async function renderAdminCreator(id, tab) {
     },
     "create-invoice": async (btn) => {
       const p = b.periods.find((x) => x.agreement.id === btn.dataset.ag && x.period.start === btn.dataset.start && x.period.end === btn.dataset.end);
-      if (!p) throw new Error("Period not found.");
-      if (btn.dataset.early && !(await confirmDialog("This period is still running. The invoice will use spend up to yesterday. Continue?", "Create invoice"))) return;
+      if (!p) throw new Error("Cycle not found. Refresh the page.");
+      if (!p.ready || p.invoice || p.settled) throw new Error("This cycle can't be invoiced right now.");
+      if (waitingForSync(p, syncedDate)) throw new Error("Meta spend for the end of this cycle hasn't synced yet. Try after the next sync.");
       const number = must(await sb.rpc("next_invoice_number"));
       must(await sb.from("invoices").insert({
         number, creator_id: id, agreement_id: p.agreement.id, period_start: p.period.start, period_end: p.period.end,
@@ -761,8 +864,13 @@ async function renderAdminCreator(id, tab) {
       const ag = b.agreements.find((a) => a.id === inv.agreement_id);
       if (!c.abn && !(await confirmDialog(`${c.display_name} has no ABN on file. Without one, GRNS may have to withhold tax from the payment. Issue anyway?`, "Issue anyway"))) return;
       const today = B.todayPerth();
-      const due = B.addDays(inv.period_end, ag?.payment_terms_days ?? 14);
-      must(await sb.from("invoices").update({ status: "issued", issue_date: today, due_date: due > today ? due : today, supplier: supplierSnapshot(c), recipient: settings }).eq("id", inv.id));
+      const row = b.periods.find((x) => x.agreement.id === inv.agreement_id && x.period.start === inv.period_start && x.period.end === inv.period_end);
+      const due = row?.dueDate ?? B.addDays(inv.period_end, ag?.payment_terms_days ?? 0);
+      // GST follows the creator's registration at the moment of issue, so the tax label and the amounts always agree.
+      const subtotal = B.round2((inv.lines ?? []).reduce((s, l) => s + Number(l.amount), 0));
+      const gst = c.gst_registered ? B.gstFor(subtotal) : 0;
+      must(await sb.from("invoices").update({ status: "issued", issue_date: today, due_date: due > today ? due : today, subtotal, gst, total: B.round2(subtotal + gst),
+        supplier: supplierSnapshot(c), recipient: settings }).eq("id", inv.id));
       toast(`${inv.number} issued. ${c.display_name} can now see it.`, "good");
       route();
     },
@@ -792,7 +900,7 @@ async function renderAdminCreator(id, tab) {
     body = (b.agreements.length ? b.agreements.slice().reverse().map((ag) => `<div class="card">
         <div class="card-head"><div><h2>${esc(ag.title)}</h2><p class="small muted">${fmtDate(ag.start_date)} to ${ag.end_date ? fmtDate(ag.end_date) : "ongoing"} · ${esc(earningsSummary(ag))}</p></div></div>
         ${termsList(ag, c)}
-        <details style="margin-top:12px"><summary class="btn sm" style="list-style:none">Edit terms</summary>${agreementForm(ag, id)}</details>
+        <details style="margin-top:12px"><summary class="btn sm" style="list-style:none">Edit terms</summary>${agreementForm(ag, id, invoicesFor(ag.id).length > 0)}</details>
       </div>`).join("") : `<div class="notice warn">No terms yet. Add them below so spend and fees calculate.</div>`) +
       `<div class="card"><details ${b.agreements.length ? "" : "open"}><summary style="cursor:pointer"><h2 style="display:inline">${b.agreements.length ? "Add New Terms" : "Add Terms"}</h2></summary>
         <p class="small muted" style="margin-top:8px">Use new terms when a deal changes (e.g. a renewal at a new rate). Set an end date on the old terms so they don't overlap.</p>
@@ -806,7 +914,7 @@ async function renderAdminCreator(id, tab) {
         </div><div><button class="btn primary" type="submit">Save rules</button></div></form></div>`;
   } else if (tab === "billing") {
     body = `${!c.legal_name || !c.bsb ? `<div class="notice warn">Invoice details are incomplete (${[!c.legal_name && "legal name", !c.abn && "ABN", !c.bsb && "bank details"].filter(Boolean).join(", ")}). The creator can add them on their Profile, or fill them in under Details & Login.</div>` : ""}
-      <div class="card"><div class="card-head"><h2>Billing Periods</h2><p class="small muted">Create an invoice once a period ends. Drafts are only visible to GRNS until issued.</p></div>${periodsTable(b, { admin: true })}</div>
+      <div class="card"><div class="card-head"><h2>Billing Cycles</h2><p class="small muted">Create an invoice when a cycle is due. Drafts are only visible to GRNS until you issue them.${syncedDate ? ` Meta spend synced to ${fmtDate(syncedDate)}.` : ""}</p></div>${periodsTable(b, { admin: true, syncedDate })}</div>
       <div class="card"><div class="card-head"><h2>Invoices</h2></div>${invoicesTable(b, { admin: true })}</div>`;
   } else if (tab === "details") {
     const f = (name, label, type = "text") => `<label class="field">${label}<input type="${type}" name="${name}" value="${esc(c[name] ?? "")}"></label>`;
@@ -829,7 +937,7 @@ async function renderAdminCreator(id, tab) {
             : "No passwords. Add the email they'll sign in with, then send them the portal link. They get a 6-digit code by email each time."}</p>
           <form class="form" data-form="create-login"><label class="field">Login email<input type="email" name="email" value="${esc(c.email ?? "")}" required></label>
             <div class="actions"><button class="btn primary" type="submit">${c.user_id ? "Update login email" : "Create login"}</button>
-            ${c.user_id ? `<button class="btn" type="button" data-act="show-invite">Show message to send</button>` : ""}</div></form>
+            ${c.user_id ? `<button class="btn" type="button" data-act="show-invite">Show message to send</button><button class="btn danger" type="button" data-act="remove-login">Turn off login</button>` : ""}</div></form>
           <div id="pw-box"></div>
         </div>
         <div class="card"><h2 style="margin-bottom:8px">Remove Creator</h2><p class="small muted" style="margin-bottom:12px">Only possible before any invoices exist. Otherwise set status to Ended.</p><button class="btn danger" data-act="delete-creator">Delete creator</button></div>
@@ -870,8 +978,9 @@ function paidDialog(inv) {
     d.innerHTML = `<form method="dialog"><div class="dbody"><h2 style="margin-bottom:16px">Mark ${esc(inv.number)} Paid</h2><div class="form">
       <label class="field">Date paid<input type="date" name="date" value="${B.todayPerth()}" required></label>
       <label class="field">Payment reference <span class="hint">optional</span><input type="text" name="ref"></label></div></div>
-      <div class="dfoot"><button class="btn" value="no" formnovalidate>Cancel</button><button class="btn primary" value="yes">Mark paid</button></div></form>`;
+      <div class="dfoot"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" value="yes">Mark paid</button></div></form>`;
     document.body.appendChild(d);
+    d.querySelector("[data-close]").addEventListener("click", () => d.close("no"));
     d.addEventListener("close", () => {
       const ok = d.returnValue === "yes";
       const fd = new FormData(d.querySelector("form"));
@@ -884,7 +993,9 @@ function paidDialog(inv) {
 
 // ------------------------------------------------------------------ admin: settings
 async function renderAdminSettings() {
+  const seq = routeSeq;
   const [settings, admins] = await Promise.all([loadSettings(), sb.from("admins").select("*").then(must)]);
+  if (seq !== routeSeq) return;
   setActions({
     "save-business": async (f, d) => {
       must(await sb.from("settings").upsert({ key: "business", value: d }));
@@ -914,7 +1025,9 @@ async function renderAdminSettings() {
 
 // ------------------------------------------------------------------ invoice (printable)
 async function renderInvoice(id) {
+  const seq = routeSeq;
   const inv = must(await sb.from("invoices").select("*").eq("id", id).maybeSingle());
+  if (seq !== routeSeq) return;
   if (!inv) { shell(`<div class="notice bad">Invoice not found.</div>`); return; }
   setActions({ print: () => window.print() });
   const s = inv.supplier ?? {}, r = inv.recipient ?? {};
@@ -926,7 +1039,7 @@ async function renderInvoice(id) {
     <div class="invoice">
       ${inv.status === "draft" ? `<div class="stamp">DRAFT</div>` : inv.status === "paid" ? `<div class="stamp paid">PAID</div>` : inv.status === "void" ? `<div class="stamp">VOID</div>` : ""}
       <div class="inv-head">
-        <div><div class="inv-title">${tax ? "Recipient Created Tax Invoice" : "Invoice"}</div><div class="muted" style="margin-top:4px">Partnership ads: ${fmtRange(inv.period_start, inv.period_end)}</div></div>
+        <div><div class="inv-title">${tax ? "Recipient Created Tax Invoice" : "Invoice"}</div><div class="muted" style="margin-top:4px">${inv.period_start === inv.period_end ? "Partnership ads: final ad spend share" : `Partnership ads, cycle ${fmtRange(inv.period_start, inv.period_end)}`}</div></div>
         <div class="inv-meta"><div><b>${esc(inv.number)}</b></div><div>Issued ${fmtDate(inv.issue_date) || "(draft)"}</div><div>Due ${fmtDate(inv.due_date) || "on issue"}</div></div>
       </div>
       <div class="parties">
