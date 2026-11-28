@@ -387,7 +387,12 @@ function creatorOverview(b) {
       <div class="tile"><div class="label">${b.sinceIsBilling ? "Ad Spend Since Last Payment" : "Ad Spend, Last 30 Days"}</div><div class="value">${money0(b.sinceSpend)}</div>
         <div class="sub">Since ${fmtDate(b.since)}${b.sinceIsBilling && pctShare ? `. ${pct(pctShare)} of this goes on your next payment` : ""}</div></div>
       <div class="tile hero"><div class="label">Next Payment</div><div class="value">${np ? money(np.amount) : "None"}</div>
-        <div class="sub">${np ? `${esc(np.label)}. Due ${fmtDate(np.due)}` : "Nothing owed right now"}</div></div>
+        <div class="sub">${np ? `${esc(np.label)}. Due ${fmtDate(np.due)}` : "Nothing owed right now"}</div>
+        ${(() => { const due = readyToInvoice(b).sort(byInvoiceDate)[0]; if (!due) return "";
+          const st = selfInvoiceState(b, due);
+          return st === "ready" ? `<div style="margin-top:12px">${genButton(due, "btn sm accent")}</div>`
+            : st === "profile" ? `<div style="margin-top:12px"><a class="btn sm accent" href="#/profile">Add bank details to invoice</a></div>`
+            : st === "waiting" ? `<div class="sub" style="margin-top:8px">Invoice available once today's ad spend updates</div>` : ""; })()}</div>
       <div class="tile"><div class="label">This Cycle</div><div class="value">${money0(now?.total ?? 0)}</div>
         <div class="sub">${now ? `${fmtRange(now.period.start, now.period.end)}: ${money0(now.usage)} usage${b.current?.usage_timing === "advance" ? " (paid upfront)" : ""}${pctShare ? ` + ${money(now.share)} ad spend share so far` : ""}` : notStarted ? `Starts ${fmtDate(b.current.start_date)}` : esc(earningsSummary(b.current))}${b.creator.gst_registered ? ", plus GST" : ""}</div></div>
       <div class="tile"><div class="label">Last Payment</div><div class="value">${b.lastPaid ? money(b.lastPaid.total) : "None"}</div>
@@ -447,6 +452,17 @@ function creatorAdsTable(b, { admin = false } = {}) {
     }).join("")}</tbody></table></div>`;
 }
 
+// Creator self-invoicing: what the button should do for a row ("ready", "waiting", "profile", or null).
+const profileMissing = (c) => [!c.legal_name && "legal name", !c.abn && "ABN", !c.bsb && "BSB", !c.account_number && "account number"].filter(Boolean);
+const creatorSyncedDate = (b) => { const s = b.ads.reduce((m, a) => (a.synced_at > m ? a.synced_at : m), ""); return s ? perthDate(s) : null; };
+function selfInvoiceState(b, p) {
+  if (!p.ready || p.invoice || p.settled || p.total <= 0) return null;
+  if (profileMissing(b.creator).length) return "profile";
+  if (waitingForSync(p, creatorSyncedDate(b))) return "waiting";
+  return "ready";
+}
+const genButton = (p, cls = "btn sm primary") => `<button class="${cls}" data-act="gen-invoice" data-ag="${p.agreement.id}" data-start="${p.period.start}" data-end="${p.period.end}" data-total="${p.total}">Generate invoice</button>`;
+
 // Has Meta spend been synced past the end of this row's ad spend window? (so the invoice isn't missing the last day)
 const waitingForSync = (p, syncedDate) => !!(p.spendWindow && p.lines.some((l) => l.kind === "spend") && (!syncedDate || syncedDate <= p.spendWindow.end));
 
@@ -458,14 +474,14 @@ function periodStatus(p, admin, syncedDate) {
   if (p.settled) return `<span class="pill plain">Settled before portal</span>`;
   if (!p.ready) return `<span class="pill plain">${p.period.current ? "Running" : "Upcoming"}</span>`;
   if (p.total <= 0) return `<span class="pill plain">Nothing owed</span>`;
-  if (!admin) return `<span class="pill plain">Being invoiced</span>`;
+  if (!admin) return `<span class="pill warn">Due, invoice it</span>`;
   return waitingForSync(p, syncedDate) ? `<span class="pill warn">Waiting for Meta sync</span>` : `<span class="pill bad">Not invoiced</span>`;
 }
 
 function periodsTable(b, { admin = false, syncedDate = null } = {}) {
   if (!b.periods.length) return `<div class="empty">${b.agreements.length ? "Billing starts on your agreement start date." : "No terms added yet."}</div>`;
   return `<div class="table-wrap"><table>
-    <thead><tr><th>Cycle</th><th class="r">Ad spend counted</th><th>Breakdown</th><th class="r">Subtotal</th><th class="r">GST</th><th class="r">Total</th><th>Due</th><th>Status</th>${admin ? "<th></th>" : ""}</tr></thead>
+    <thead><tr><th>Cycle</th><th class="r">Ad spend counted</th><th>Breakdown</th><th class="r">Subtotal</th><th class="r">GST</th><th class="r">Total</th><th>Due</th><th>Status</th><th></th></tr></thead>
     <tbody>${b.periods.map((p) => {
       const inv = p.invoice;
       const lines = inv ? inv.lines : p.lines;
@@ -481,7 +497,10 @@ function periodsTable(b, { admin = false, syncedDate = null } = {}) {
       <td>${fmtDate(inv?.due_date ?? p.dueDate)}</td>
       <td>${periodStatus(p, admin, syncedDate)}</td>
       ${admin ? `<td>${canInvoice && !waitingForSync(p, syncedDate)
-        ? `<button class="btn sm primary" data-act="create-invoice" data-ag="${p.agreement.id}" data-start="${p.period.start}" data-end="${p.period.end}">Create invoice</button>` : ""}</td>` : ""}
+        ? `<button class="btn sm primary" data-act="create-invoice" data-ag="${p.agreement.id}" data-start="${p.period.start}" data-end="${p.period.end}">Create invoice</button>` : ""}</td>`
+        : `<td>${(() => { const st = selfInvoiceState(b, p);
+            return st === "ready" ? genButton(p) : st === "waiting" ? `<span class="small muted">Ready once today's ad spend updates</span>`
+              : st === "profile" ? `<a class="btn sm" href="#/profile">Add bank details first</a>` : ""; })()}</td>`}
     </tr>`;
     }).join("")}</tbody></table></div>`;
 }
@@ -492,7 +511,7 @@ function invoicesTable(b, { admin = false } = {}) {
   return `<div class="table-wrap"><table>
     <thead><tr><th>Invoice</th><th>Cycle</th><th class="r">Total</th><th>Issued</th><th>Due</th><th>Status</th><th></th></tr></thead>
     <tbody>${b.invoices.map((i) => `<tr>
-      <td><b>${esc(i.number)}</b></td><td>${fmtRange(i.period_start, i.period_end)}</td><td class="r">${money(i.total)}</td>
+      <td><b>${esc(i.number)}</b>${admin && i.issued_by !== "grns" ? `<div class="small muted">${i.issued_by === "auto" ? "Created automatically" : "Sent by creator"}${i.emailed_at ? ", emailed to you" : ""}</div>` : ""}</td><td>${fmtRange(i.period_start, i.period_end)}</td><td class="r">${money(i.total)}</td>
       <td>${fmtDate(i.issue_date) || `<span class="muted">Not yet</span>`}</td><td>${fmtDate(i.due_date)}</td><td>${pill(i)}</td>
       <td><div class="actions" style="justify-content:flex-end">
         <a class="btn sm" href="#/invoice/${i.id}">View</a>
@@ -524,6 +543,13 @@ async function renderCreatorPage(tab) {
   const b = await loadCreatorBundle(state.creatorId, { asCreator: true });
   if (seq !== routeSeq) return; // a newer page load started
   setActions({
+    "gen-invoice": async (btn) => {
+      const { ag, start, end, total } = btn.dataset;
+      if (!(await confirmDialog(`Create your invoice for ${fmtRange(start, end)} (${money(Number(total))})? It's sent to GRNS straight away.`, "Create and send"))) return;
+      const r = await callFn("creator-invoice", { agreement_id: ag, period_start: start, period_end: end });
+      toast(`Invoice ${r.number} sent to GRNS`, "good");
+      location.hash = `#/invoice/${r.id}`;
+    },
     "save-profile": async (f, d) => {
       must(await sb.rpc("update_my_profile", { p: {
         legal_name: d.legal_name, abn: d.abn.replace(/\s/g, ""), address: d.address,
@@ -539,7 +565,7 @@ async function renderCreatorPage(tab) {
     body = head("Your Ads", "Every GRNS partnership ad running with your handle.") + `<div class="card">${creatorAdsTable(b)}</div>`;
   } else if (tab === "payments") {
     body = head("Payments", "What you're owed each cycle and when it's paid.") +
-      `<div class="card"><div class="card-head"><h2>Billing Cycles</h2></div>${periodsTable(b)}</div>
+      `<div class="card"><div class="card-head"><div><h2>Billing Cycles</h2><p class="small muted" style="margin-top:4px">When a cycle is due, press Generate invoice and it's sent to GRNS. If you don't, we create it automatically that evening, so you're never paid late.</p></div></div>${periodsTable(b)}</div>
        <div class="card"><div class="card-head"><h2>Invoices</h2><p class="small muted">GRNS prepares these for you from your terms, so you don't need to send your own.</p></div>${invoicesTable(b)}</div>`;
   } else if (tab === "profile") {
     const missing = !b.creator.legal_name || !b.creator.bsb || !b.creator.account_number;
@@ -1041,7 +1067,7 @@ async function renderInvoice(id) {
     <div class="invoice">
       ${inv.status === "draft" ? `<div class="stamp">DRAFT</div>` : inv.status === "paid" ? `<div class="stamp paid">PAID</div>` : inv.status === "void" ? `<div class="stamp">VOID</div>` : ""}
       <div class="inv-head">
-        <div><div class="inv-title">${tax ? "Recipient Created Tax Invoice" : "Invoice"}</div><div class="muted" style="margin-top:4px">${inv.period_start === inv.period_end ? "Partnership ads: final ad spend share" : `Partnership ads, cycle ${fmtRange(inv.period_start, inv.period_end)}`}</div></div>
+        <div><div class="inv-title">${inv.issued_by === "creator" ? (tax ? "Tax Invoice" : "Invoice") : tax ? "Recipient Created Tax Invoice" : "Invoice"}</div><div class="muted" style="margin-top:4px">${inv.period_start === inv.period_end ? "Partnership ads: final ad spend share" : `Partnership ads, cycle ${fmtRange(inv.period_start, inv.period_end)}`}</div></div>
         <div class="inv-meta"><div><b>${esc(inv.number)}</b></div><div>Issued ${fmtDate(inv.issue_date) || "(draft)"}</div><div>Due ${fmtDate(inv.due_date) || "on issue"}</div></div>
       </div>
       <div class="parties">
@@ -1058,9 +1084,11 @@ async function renderInvoice(id) {
       </div>
       <div class="pay"><b>Payment to</b><br>${esc(s.bank_account_name ?? "")}${s.bsb ? ` · BSB ${esc(s.bsb)}` : ""}${s.account_number ? ` · Account ${esc(s.account_number)}` : ""}
         ${inv.status === "paid" ? `<br>Paid ${fmtDate(inv.paid_date)}${inv.payment_ref ? `, ref ${esc(inv.payment_ref)}` : ""}` : ""}</div>
-      <p class="fine">${tax
+      <p class="fine">${inv.issued_by === "creator"
+        ? `Issued by ${esc(s.legal_name || s.name || "the supplier")} through the GRNS partner portal.${tax ? "" : " The supplier is not registered for GST, so no GST is charged."}`
+        : (inv.issued_by === "auto" ? "Created automatically by the GRNS partner portal from the agreed terms. " : "") + (tax
         ? `This recipient created tax invoice is issued by ${esc(r.legal_name || r.name || "the recipient")} under a written agreement with the supplier. The supplier will not issue a tax invoice for this supply.`
-        : "Prepared by the recipient on behalf of the supplier. The supplier is not registered for GST, so no GST is charged."}
+        : "Prepared by the recipient on behalf of the supplier. The supplier is not registered for GST, so no GST is charged.")}
         Ad spend figures are as reported by Meta for the supplier's partnership ads in the period.</p>
     </div></div>`;
 }
