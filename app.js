@@ -475,7 +475,7 @@ function periodsTable(b, { admin = false, syncedDate = null } = {}) {
       return `<tr>
       <td><b>${p.kind === "final" ? "Final ad spend share" : fmtRange(p.period.start, p.period.end)}</b>
         ${!p.ready ? `<div class="small muted">${p.period.current ? "Running, figures update daily" : "Upcoming, estimate so far"}</div>` : p.period.current ? `<div class="small muted">Current cycle</div>` : ""}</td>
-      <td class="r">${p.settled && !inv ? `<span class="muted">Paid before portal</span>` : w ? `${money(p.spend)}${winNote}` : `<span class="muted">None yet</span>`}</td>
+      <td class="r">${inv ? `<span class="muted">See breakdown</span>` : p.settled ? `<span class="muted">Paid before portal</span>` : w ? `${money(p.spend)}${winNote}` : `<span class="muted">None yet</span>`}</td>
       <td class="small">${lines.map((l) => `${esc(l.description)}: ${money(l.amount)}`).join("<br>") || `<span class="muted">Nothing this cycle</span>`}</td>
       <td class="r">${money(inv ? inv.subtotal : p.subtotal)}</td><td class="r">${money(inv ? inv.gst : p.gst)}</td><td class="r"><b>${money(inv ? inv.total : p.total)}</b></td>
       <td>${fmtDate(inv?.due_date ?? p.dueDate)}</td>
