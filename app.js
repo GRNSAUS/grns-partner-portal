@@ -806,7 +806,7 @@ async function renderAdminDashboard(range) {
     <div class="card">
       <div class="card-head"><div><h2>Live Ads</h2><p class="small muted">Every creator ad running now, ${range === "month" ? "this month" : `last ${Number(range) || 30} days`}. Cost per sale here is ad spend only.</p></div></div>
       ${liveAds.length ? `<div class="table-wrap"><table><thead><tr><th></th><th>Ad</th><th>Creator</th><th class="r">Spend</th><th class="r">Sales</th><th class="r">Revenue</th><th class="r">ROAS</th><th class="r">Cost per sale</th></tr></thead><tbody>
-        ${liveAds.map(({ a, r, c }) => `<tr><td>${a.thumbnail_url ? `<img class="thumb" src="${esc(a.thumbnail_url)}" alt="" loading="lazy">` : `<div class="thumb"></div>`}</td>
+        ${liveAds.map(({ a, r, c }) => `<tr><td>${a.thumbnail_url ? `<img class="thumb" src="${esc(a.thumbnail_url)}" alt="">` : `<div class="thumb"></div>`}</td>
           <td><div class="ad-name" title="${esc(a.ad_name)}">${esc(adName(a))}</div></td><td>${esc(c?.display_name ?? "")}</td>
           <td class="r">${money0(r.spend)}</td><td class="r">${int(r.purchases)}</td><td class="r">${money0(r.revenue)}</td><td class="r">${roas(Number(r.revenue || 0), Number(r.spend || 0))}</td>
           <td class="r">${Number(r.purchases) > 0 ? money(Number(r.spend) / Number(r.purchases)) : "–"}</td></tr>`).join("")}
