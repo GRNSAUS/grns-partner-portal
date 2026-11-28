@@ -91,6 +91,8 @@ function usageLine(ag, p) {
 }
 
 function shareLine(ag, win, spendByDate) {
+  // Spend before share_from was already paid for outside the portal.
+  if (win && ag.share_from && win.start < ag.share_from) win = win.end < ag.share_from ? null : { start: ag.share_from, end: win.end };
   const pct = Number(ag.spend_pct) || 0;
   if (pct <= 0 || !win) return { line: null, spend: win ? spendBetween(spendByDate, win.start, win.end) : 0 };
   const spend = spendBetween(spendByDate, win.start, win.end);
@@ -163,10 +165,24 @@ export function cycleNow(ag, spendByDate, asOf = todayPerth()) {
   if (!ag) return null;
   const p = billingPeriods(ag, asOf).find((x) => x.current);
   if (!p) return null;
-  const spend = spendBetween(spendByDate, p.start, minD(p.end, asOf));
+  const from = ag.share_from && ag.share_from > p.start ? ag.share_from : p.start; // spend before share_from was paid already
+  const spend = from <= asOf ? spendBetween(spendByDate, from, minD(p.end, asOf)) : 0;
   const usage = usageLine(ag, p)?.amount ?? 0;
   const share = round2((spend * (Number(ag.spend_pct) || 0)) / 100);
   return { period: p, spend, usage, share, total: round2(usage + share) };
+}
+
+// First day of ad spend that hasn't been billed yet: the day after the last invoiced or settled spend window,
+// never before the agreement start or share_from. rows must already carry .invoice (or not).
+export function unbilledFrom(ag, rows) {
+  if (!ag) return null;
+  let from = maxD(ag.start_date, ag.share_from || ag.start_date);
+  for (const r of rows) {
+    if (r.agreement.id !== ag.id || !r.spendWindow) continue;
+    const billed = r.settled || (r.invoice && r.invoice.status !== "void");
+    if (billed && addDays(r.spendWindow.end, 1) > from) from = addDays(r.spendWindow.end, 1);
+  }
+  return from;
 }
 
 // The agreement in force today, else the next one to start, else the most recent.

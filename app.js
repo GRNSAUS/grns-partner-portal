@@ -228,13 +228,16 @@ async function loadCreatorBundle(cid, { asCreator = false } = {}) {
   }));
   const current = B.currentAgreement(agreements, today);
   const now = B.cycleNow(current, spendByDate, today); // the cycle running today
-  const periodTotals = now
-    ? await sb.rpc("creator_ad_totals", { p_creator: cid, p_from: now.period.start, p_to: now.period.end }).then(must)
-    : [];
+  // Spend shown to the creator: since their last billed cycle (or the last 30 days when there are no terms yet).
+  const unbilled = B.unbilledFrom(current, periods);
+  const since = unbilled && unbilled <= today ? unbilled : B.addDays(today, -29);
+  const sinceTotals = await sb.rpc("creator_ad_totals", { p_creator: cid, p_from: since, p_to: today }).then(must);
+  const lastPaid = visibleInvoices.filter((i) => i.status === "paid").sort((x, y) => (x.paid_date < y.paid_date ? 1 : -1))[0] ?? null;
   return {
     creator, agreements, ads, daily: daily ?? [], spendByDate, invoices: visibleInvoices, periods, current, now, today,
+    since, sinceIsBilling: !!unbilled && unbilled <= today, sinceSpend: B.spendBetween(spendByDate, since, today), lastPaid,
     life: Object.fromEntries((life ?? []).map((t) => [t.ad_id, t])),
-    periodTotals: Object.fromEntries((periodTotals ?? []).map((t) => [t.ad_id, t])),
+    sinceTotals: Object.fromEntries((sinceTotals ?? []).map((t) => [t.ad_id, t])),
   };
 }
 
@@ -303,7 +306,7 @@ function drawChart(el, series) {
   const n = series.length || 1;
   const slot = iw / n;
   const gap = slot > 6 ? 2 : slot > 3 ? 1 : 0;
-  const bw = Math.max(1, slot - gap);
+  const bw = Math.min(48, Math.max(1, slot - gap)); // keep bars slim when there are only a few days
   const y = (v) => padT + ih - (v / top) * ih;
   const every = Math.max(1, Math.ceil(n / Math.max(2, Math.floor(iw / 90))));
 
@@ -314,7 +317,7 @@ function drawChart(el, series) {
   }).join("");
   const bars = series.map((d, i) => {
     const h = (Number(d.spend) / top) * ih;
-    return `<path data-i="${i}" d="${roundedTop(padL + i * slot + gap / 2, padT + ih - h, bw, h, 4)}" fill="var(--bar)"/>`;
+    return `<path data-i="${i}" d="${roundedTop(padL + i * slot + (slot - bw) / 2, padT + ih - h, bw, h, 4)}" fill="var(--bar)"/>`;
   }).join("");
   const labels = series.map((d, i) => (i % every === 0 ? `<text x="${padL + i * slot + slot / 2}" y="${H - 8}" text-anchor="middle">${fmtShort(d.date)}</text>` : "")).join("");
 
@@ -374,30 +377,28 @@ function termsList(ag, creator) {
 
 function creatorOverview(b) {
   const now = b.now;
-  const lifetime = b.daily.reduce((s, d) => s + Number(d.spend), 0);
-  const firstDay = b.daily.find((d) => Number(d.spend) > 0)?.date;
   const np = nextPayment(b);
   const synced = b.ads.reduce((m, a) => (a.synced_at > m ? a.synced_at : m), "");
-  const active = b.ads.filter((a) => a.effective_status === "ACTIVE").length;
   const notStarted = b.current && b.current.start_date > b.today;
+  const pctShare = Number(b.current?.spend_pct) || 0;
+  const settledBefore = b.periods.some((p) => p.settled);
   return `
     <div class="grid tiles">
-      <div class="tile"><div class="label">Ad Spend This Cycle</div><div class="value">${money0(now?.spend ?? 0)}</div>
-        <div class="sub">${now ? fmtRange(now.period.start, now.period.end) : notStarted ? `Starts ${fmtDate(b.current.start_date)}` : "No cycle running"}</div></div>
-      <div class="tile"><div class="label">Your Earnings This Cycle</div><div class="value">${money0(now?.total ?? 0)}</div>
-        <div class="sub">${now ? `${money0(now.usage)} usage${Number(b.current?.spend_pct) > 0 ? ` + ${money(now.share)} ad spend share so far` : ""}` : esc(earningsSummary(b.current))}${b.creator.gst_registered ? ", plus GST" : ""}</div></div>
+      <div class="tile"><div class="label">${b.sinceIsBilling ? "Ad Spend Since Last Payment" : "Ad Spend, Last 30 Days"}</div><div class="value">${money0(b.sinceSpend)}</div>
+        <div class="sub">Since ${fmtDate(b.since)}${b.sinceIsBilling && pctShare ? `. ${pct(pctShare)} of this goes on your next payment` : ""}</div></div>
       <div class="tile hero"><div class="label">Next Payment</div><div class="value">${np ? money(np.amount) : "None"}</div>
         <div class="sub">${np ? `${esc(np.label)}. Due ${fmtDate(np.due)}` : "Nothing owed right now"}</div></div>
-      <div class="tile"><div class="label">Lifetime Ad Spend</div><div class="value">${money0(lifetime)}</div>
-        <div class="sub">${b.ads.length} ads, ${active} running${firstDay ? `. Since ${fmtDate(firstDay)}` : ""}</div></div>
+      <div class="tile"><div class="label">This Cycle</div><div class="value">${money0(now?.total ?? 0)}</div>
+        <div class="sub">${now ? `${fmtRange(now.period.start, now.period.end)}: ${money0(now.usage)} usage${b.current?.usage_timing === "advance" ? " (paid upfront)" : ""}${pctShare ? ` + ${money(now.share)} ad spend share so far` : ""}` : notStarted ? `Starts ${fmtDate(b.current.start_date)}` : esc(earningsSummary(b.current))}${b.creator.gst_registered ? ", plus GST" : ""}</div></div>
+      <div class="tile"><div class="label">Last Payment</div><div class="value">${b.lastPaid ? money(b.lastPaid.total) : "None"}</div>
+        <div class="sub">${b.lastPaid ? `Paid ${fmtDate(b.lastPaid.paid_date)}, invoice ${esc(b.lastPaid.number)}` : settledBefore ? "Earlier payments were made before this portal" : "No payments yet"}</div></div>
     </div>
     <div class="grid two" style="margin-top:16px">
       <div class="card">
         <div class="card-head"><div><h2>Daily Ad Spend</h2><p class="small muted">Updated daily from Meta${synced ? `. Last update ${fmtWhen(synced)}` : ""}</p></div>
           <div class="seg" role="tablist">
-            ${now ? `<button data-act="range" data-range="period" class="on">This cycle</button>` : ""}
-            <button data-act="range" data-range="30" class="${now ? "" : "on"}">30 days</button>
-            <button data-act="range" data-range="90">90 days</button>
+            <button data-act="range" data-range="since" class="on">${b.sinceIsBilling ? "Since last payment" : "Last 30 days"}</button>
+            ${b.sinceIsBilling ? `<button data-act="range" data-range="30">Last 30 days</button>` : ""}
           </div></div>
         <div class="chart" id="spend-chart"></div>
         <details style="margin-top:8px"><summary class="small muted" style="cursor:pointer">Show as table</summary><div id="spend-table" class="table-wrap" style="margin-top:8px"></div></details>
@@ -409,11 +410,10 @@ function creatorOverview(b) {
 function mountOverviewChart(b) {
   const el = document.getElementById("spend-chart");
   if (!el) return;
-  let range = b.now ? "period" : "30";
+  let range = "since";
   const draw = () => {
-    let start, end = b.today;
-    if (range === "period" && b.now) { start = b.now.period.start; end = b.now.period.end < b.today ? b.now.period.end : b.today; }
-    else start = B.addDays(b.today, -(Number(range) - 1));
+    const end = b.today;
+    const start = range === "since" ? b.since : B.addDays(b.today, -(Number(range) - 1));
     const series = B.dailySeries(b.daily, start, end);
     drawChart(el, series);
     document.getElementById("spend-table").innerHTML = `<table><thead><tr><th>Date</th><th class="r">Spend</th><th class="r">Impressions</th><th class="r">Link clicks</th></tr></thead><tbody>
@@ -429,18 +429,19 @@ function mountOverviewChart(b) {
 }
 
 function creatorAdsTable(b, { admin = false } = {}) {
-  const rows = [...b.ads].sort((x, y) => (Number(b.life[y.ad_id]?.spend) || 0) - (Number(b.life[x.ad_id]?.spend) || 0));
+  const sortKey = (a) => (Number(b.sinceTotals[a.ad_id]?.spend) || 0) * 1e6 + (Number(b.life[a.ad_id]?.spend) || 0);
+  const rows = [...b.ads].sort((x, y) => sortKey(y) - sortKey(x));
   if (!rows.length) return `<div class="empty">No ads linked yet. ${admin ? "Assign ads from the Meta Ads page." : "They'll show here once your first ad goes live."}</div>`;
   return `<div class="table-wrap"><table>
-    <thead><tr><th></th><th>Ad</th><th>Status</th><th class="r">Spend this cycle</th><th class="r">Lifetime spend</th><th class="r">Impressions</th><th class="r">Link clicks</th>${admin ? "<th>Name shown to creator</th><th></th>" : ""}</tr></thead>
+    <thead><tr><th></th><th>Ad</th><th>Status</th><th class="r">Spend since ${fmtShort(b.since)}</th><th class="r">Impressions</th><th class="r">Link clicks</th>${admin ? `<th class="r">Lifetime spend</th><th>Name shown to creator</th><th></th>` : ""}</tr></thead>
     <tbody>${rows.map((a) => {
-      const l = b.life[a.ad_id] ?? {}, p = b.periodTotals[a.ad_id] ?? {};
+      const l = b.life[a.ad_id] ?? {}, p = b.sinceTotals[a.ad_id] ?? {};
       return `<tr>
         <td>${a.thumbnail_url ? `<img class="thumb" src="${esc(a.thumbnail_url)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : `<div class="thumb"></div>`}</td>
         <td><div class="ad-name" ${admin ? `title="Meta name: ${esc(a.ad_name)}"` : ""}>${esc(adName(a))}</div><div class="small muted">Live since ${fmtDate(perthDate(a.created_time))}</div></td>
         <td>${statusPill(a.effective_status)}</td>
-        <td class="r">${money(p.spend)}</td><td class="r">${money(l.spend)}</td><td class="r">${int(l.impressions)}</td><td class="r">${int(l.link_clicks)}</td>
-        ${admin ? `<td><input type="text" value="${esc(a.label ?? "")}" placeholder="${esc(adName({ ad_name: a.ad_name }))}" data-change="label" data-ad="${esc(a.ad_id)}" style="min-width:180px"></td>
+        <td class="r">${money(p.spend)}</td><td class="r">${int(p.impressions)}</td><td class="r">${int(p.link_clicks)}</td>
+        ${admin ? `<td class="r">${money(l.spend)}</td><td><input type="text" value="${esc(a.label ?? "")}" placeholder="${esc(adName({ ad_name: a.ad_name }))}" data-change="label" data-ad="${esc(a.ad_id)}" style="min-width:180px"></td>
           <td><button class="btn sm" data-act="unassign" data-ad="${esc(a.ad_id)}">Unassign</button></td>` : ""}
       </tr>`;
     }).join("")}</tbody></table></div>`;
@@ -474,7 +475,7 @@ function periodsTable(b, { admin = false, syncedDate = null } = {}) {
       return `<tr>
       <td><b>${p.kind === "final" ? "Final ad spend share" : fmtRange(p.period.start, p.period.end)}</b>
         ${!p.ready ? `<div class="small muted">${p.period.current ? "Running, figures update daily" : "Upcoming, estimate so far"}</div>` : p.period.current ? `<div class="small muted">Current cycle</div>` : ""}</td>
-      <td class="r">${w ? `${money(p.spend)}${winNote}` : `<span class="muted">None yet</span>`}</td>
+      <td class="r">${p.settled && !inv ? `<span class="muted">Paid before portal</span>` : w ? `${money(p.spend)}${winNote}` : `<span class="muted">None yet</span>`}</td>
       <td class="small">${lines.map((l) => `${esc(l.description)}: ${money(l.amount)}`).join("<br>") || `<span class="muted">Nothing this cycle</span>`}</td>
       <td class="r">${money(inv ? inv.subtotal : p.subtotal)}</td><td class="r">${money(inv ? inv.gst : p.gst)}</td><td class="r"><b>${money(inv ? inv.total : p.total)}</b></td>
       <td>${fmtDate(inv?.due_date ?? p.dueDate)}</td>
@@ -746,6 +747,7 @@ function agreementForm(ag, creatorId, locked = false) {
       <label class="field">Content fee (one-off, ex GST)<input type="number" step="0.01" min="0" name="content_fee" value="${a.content_fee}"></label>
       <label class="field">Content fee billed in cycle containing <span class="hint">defaults to start</span><input type="date" name="content_fee_date" value="${a.content_fee_date ?? ""}"></label>
       <label class="field">Billed in the portal from <span class="hint">optional, a cycle start date. Earlier cycles count as already paid</span><input type="date" name="billed_from" value="${a.billed_from ?? ""}"></label>
+      <label class="field">Ad spend share counted from <span class="hint">optional. Spend before this date was already paid</span><input type="date" name="share_from" value="${a.share_from ?? ""}"></label>
       <label class="field full">Notes <span class="hint">the creator can see these</span><textarea name="notes">${esc(a.notes ?? "")}</textarea></label>
     </div>
     <div class="actions"><button class="btn primary" type="submit">${ag ? "Save changes" : "Add terms"}</button>
@@ -776,7 +778,7 @@ async function renderAdminCreator(id, tab) {
         billing_anchor: locked ? existing.billing_anchor : d.billing_anchor, usage_timing: locked ? existing.usage_timing : d.usage_timing,
         usage_fee: Number(d.usage_fee) || 0, usage_fee_period: d.usage_fee_period, spend_pct: Number(d.spend_pct) || 0,
         content_fee: Number(d.content_fee) || 0, content_fee_date: val(d.content_fee_date),
-        payment_terms_days: Number(d.payment_terms_days) || 0, notes: val(d.notes), billed_from: val(d.billed_from),
+        payment_terms_days: Number(d.payment_terms_days) || 0, notes: val(d.notes), billed_from: val(d.billed_from), share_from: val(d.share_from),
       };
       if (row.end_date && row.end_date < row.start_date) throw new Error("End date is before the start date.");
       const clash = b.agreements.find((x) => x.id !== d.id && B.overlaps(x, row));
