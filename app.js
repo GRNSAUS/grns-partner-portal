@@ -528,7 +528,7 @@ function invoicesTable(b, { admin = false } = {}) {
   return `<div class="table-wrap"><table>
     <thead><tr><th>Invoice</th><th>Cycle</th><th class="r">Total</th><th>Issued</th><th>Due</th><th>Status</th><th></th></tr></thead>
     <tbody>${b.invoices.map((i) => `<tr>
-      <td><b>${esc(i.number)}</b>${admin && i.issued_by !== "grns" ? `<div class="small muted">${i.issued_by === "auto" ? "Created automatically" : "Sent by creator"}${i.emailed_at ? ", emailed to you" : ""}</div>` : ""}</td><td>${fmtRange(i.period_start, i.period_end)}</td><td class="r">${money(i.total)}</td>
+      <td><b>${esc(i.number)}</b>${admin && i.issued_by !== "grns" ? `<div class="small muted">${i.issued_by === "auto" ? "Created automatically" : "Sent by creator"}${i.emailed_at ? ", emailed to you" : ""}</div>` : ""}${admin && i.xero_invoice_id ? `<div class="small muted">In Xero${i.xero_status ? ` (${esc(i.xero_status.toLowerCase())})` : ""}</div>` : ""}</td><td>${fmtRange(i.period_start, i.period_end)}</td><td class="r">${money(i.total)}</td>
       <td>${fmtDate(i.issue_date) || `<span class="muted">Not yet</span>`}</td><td>${fmtDate(i.due_date)}</td><td>${pill(i)}</td>
       <td><div class="actions" style="justify-content:flex-end">
         <a class="btn sm" href="#/invoice/${i.id}">View</a><button class="btn sm" data-act="pdf" data-id="${i.id}" data-number="${esc(i.number)}">PDF</button>
@@ -1182,9 +1182,29 @@ function paidDialog(inv) {
 // ------------------------------------------------------------------ admin: settings
 async function renderAdminSettings() {
   const seq = routeSeq;
-  const [settings, admins, dashSet] = await Promise.all([loadSettings(), sb.from("admins").select("*").then(must), sb.from("settings").select("value").eq("key", "dashboard").maybeSingle().then(must)]);
+  const [settings, admins, dashSet, xero] = await Promise.all([loadSettings(), sb.from("admins").select("*").then(must), sb.from("settings").select("value").eq("key", "dashboard").maybeSingle().then(must), sb.rpc("xero_status").then(must)]);
+  // Coming back from Xero's sign-in page
+  const xeroResult = new URLSearchParams(location.search).get("xero");
+  if (xeroResult) {
+    history.replaceState(null, "", location.pathname + location.hash);
+    setTimeout(() => toast({ connected: "Xero connected", expired: "That Xero sign-in expired. Please try again.", "no-organisation": "No Xero organisation was found on that login.", error: "Xero couldn't be connected. Please try again." }[xeroResult] ?? "Xero: " + xeroResult, xeroResult === "connected" ? "good" : "bad"), 300);
+  }
   if (seq !== routeSeq) return;
   setActions({
+    "xero-connect": async () => {
+      const r = await callFn("xero", { action: "connect" });
+      location.href = r.url;
+    },
+    "xero-sync": async () => {
+      const r = await callFn("xero", { action: "sync" });
+      toast(`Xero checked: ${r.pushed?.length ?? 0} added, ${r.paid?.length ?? 0} marked paid${r.errors?.length ? `, ${r.errors.length} problem(s)` : ""}`, r.errors?.length ? "bad" : "good");
+      route();
+    },
+    "xero-disconnect": async () => {
+      if (!(await confirmDialog("Disconnect Xero? New invoices stop going into Xero, and paid bills stop syncing back.", "Disconnect"))) return;
+      await callFn("xero", { action: "disconnect" });
+      route();
+    },
     "save-budget": async (f, d) => {
       must(await sb.from("settings").upsert({ key: "dashboard", value: { ...(dashSet?.value ?? {}), monthly_creator_budget: Number(d.budget) || 0 } }));
       toast("Budget saved", "good");
@@ -1207,9 +1227,17 @@ async function renderAdminSettings() {
           ${f("name", "Trading name")}${f("legal_name", "Legal entity name")}${f("abn", "ABN")}${f("email", "Accounts email")}
           <label class="field full">Address<textarea name="address">${esc(settings.address ?? "")}</textarea></label>
           ${f("invoice_prefix", "Invoice number prefix", "e.g. GRNS-PA-")}
+          ${f("xero_account_code", "Xero account code for creator bills", "optional, e.g. your Advertising account")}
           <label class="field full">Xero bills inbox email <span class="hint">optional. Every invoice PDF is also sent here, so it lands in Xero as a draft bill. Find it in Xero under Bills to pay, "Email bills to"</span><input type="email" name="xero_email" value="${esc(settings.xero_email ?? "")}" placeholder="something@bills.xero.com"></label>
         </div><div><button class="btn primary" type="submit">Save</button></div></form></div>
-      <div class="card"><h2 style="margin-bottom:6px">Monthly Creator Budget</h2><p class="small muted" style="margin-bottom:16px">Shown on the dashboard against what creators cost each month (fees, % of spend and content).</p>
+      <div class="card"><h2 style="margin-bottom:6px">Xero</h2>
+        ${xero?.connected
+          ? `<p class="small muted" style="margin-bottom:12px">Connected to <b style="color:var(--ink)">${esc(xero.tenant_name)}</b> since ${fmtDate(perthDate(xero.connected_at))}. New invoices go into Xero as draft bills with the PDF attached. Bills you pay in Xero are marked paid here automatically (checked every hour).</p>
+             ${xero.last_sync_at ? `<p class="small muted" style="margin-bottom:12px">Last checked ${fmtWhen(xero.last_sync_at)}: ${xero.last_sync_result?.pushed?.length ?? 0} added, ${xero.last_sync_result?.paid?.length ?? 0} marked paid${xero.last_sync_result?.errors?.length ? `. <span class="err">${esc(xero.last_sync_result.errors[0])}</span>` : ""}</p>` : ""}
+             <div class="actions"><button class="btn primary" data-act="xero-sync">Check Xero now</button><button class="btn danger" data-act="xero-disconnect">Disconnect</button></div>`
+          : `<p class="small muted" style="margin-bottom:12px">Connect Xero so every creator invoice goes in as a draft bill with its PDF, and bills you pay in Xero are marked paid here automatically.</p>
+             <button class="btn primary" data-act="xero-connect">Connect Xero</button>`}
+        <h2 style="margin:28px 0 6px">Monthly Creator Budget</h2><p class="small muted" style="margin-bottom:16px">Shown on the dashboard against what creators cost each month (fees, % of spend and content).</p>
         <form class="form" data-form="save-budget"><label class="field">Budget per month (AUD)<input type="number" min="0" step="1" name="budget" value="${esc(dashSet?.value?.monthly_creator_budget ?? "")}"></label><div><button class="btn" type="submit">Save budget</button></div></form>
         <h2 style="margin:28px 0 16px">Admins</h2>
         <ul style="margin:0 0 16px;padding-left:18px">${admins.map((a) => `<li>${esc(a.email)}</li>`).join("")}</ul>
