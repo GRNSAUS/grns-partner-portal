@@ -68,7 +68,23 @@ const creatorStatusPill = (s) => `<span class="pill ${s === "active" ? "good" : 
 const state = { user: null, role: null, creatorId: null };
 let actions = {};
 let chartRedraw = null;
-const baseActions = { logout: async () => { await sb.auth.signOut(); } };
+// Server-made PDF of an invoice (row level security decides who can download what).
+async function downloadPdf(id, number) {
+  const { data: { session } } = await sb.auth.getSession();
+  const res = await fetch(`${SUPABASE_URL}/functions/v1/invoice-pdf`, {
+    method: "POST", body: JSON.stringify({ id }),
+    headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${session?.access_token ?? ""}` },
+  });
+  if (!res.ok) throw new Error("Couldn't create the PDF. Please try again.");
+  const href = URL.createObjectURL(await res.blob());
+  const a = Object.assign(document.createElement("a"), { href, download: `${number || "invoice"}.pdf` });
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(href), 10000);
+}
+const baseActions = {
+  logout: async () => { await sb.auth.signOut(); },
+  pdf: (el) => downloadPdf(el.dataset.id, el.dataset.number),
+};
 const setActions = (obj) => { actions = { ...baseActions, ...obj }; };
 
 document.addEventListener("click", (e) => {
@@ -132,7 +148,8 @@ async function route() {
       if (parts[1] === "creator" && parts[2]) return await renderAdminCreator(parts[2], parts[3] || "dashboard");
       if (parts[1] === "ads") return await renderAdminAds(parts[2] || "unassigned");
       if (parts[1] === "settings") return await renderAdminSettings();
-      return await renderAdminHome();
+      if (parts[1] === "creators") return await renderAdminHome();
+      return await renderAdminDashboard(parts[2] || "30");
     }
     if (state.role === "creator") return await renderCreatorPage(parts[0] || "overview");
     return renderNoAccess();
@@ -144,7 +161,7 @@ async function route() {
 
 function shell(content, active = "") {
   const links = state.role === "admin"
-    ? [["#/admin", "Creators", "home"], ["#/admin/ads", "Meta Ads", "ads"], ["#/admin/settings", "Settings", "settings"]]
+    ? [["#/admin", "Dashboard", "dash"], ["#/admin/creators", "Creators", "home"], ["#/admin/ads", "Meta Ads", "ads"], ["#/admin/settings", "Settings", "settings"]]
     : state.role === "creator"
       ? [["#/overview", "Overview", "overview"], ["#/ads", "Your Ads", "ads"], ["#/payments", "Payments", "payments"], ["#/profile", "Profile", "profile"]]
       : [];
@@ -297,7 +314,7 @@ function roundedTop(x, y, w, h, r) {
   return `M${x},${y + h}V${y + r}Q${x},${y} ${x + r},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${y + h}Z`;
 }
 
-function drawChart(el, series) {
+function drawChart(el, series, opts = {}) {
   const W = Math.max(280, el.clientWidth), H = 230, padL = 56, padR = 4, padT = 10, padB = 28;
   const iw = W - padL - padR, ih = H - padT - padB;
   const max = Math.max(0, ...series.map((d) => Number(d.spend)));
@@ -334,7 +351,7 @@ function drawChart(el, series) {
     if (i < 0 || i >= series.length) return reset();
     const d = series[i];
     paths.forEach((p, j) => p.setAttribute("fill", j === i ? "var(--bar)" : "var(--bar-dim)"));
-    tip.innerHTML = `<b>${money(d.spend)}</b><span>${fmtDate(d.date)} · ${int(d.impressions)} impressions</span>`;
+    tip.innerHTML = `<b>${money(d.spend)}</b><span>${fmtDate(d.date)} · ${opts.sub ? opts.sub(d) : `${int(d.impressions)} impressions`}</span>`;
     tip.style.left = `${r.left + padL + i * slot + slot / 2}px`;
     tip.style.top = `${r.top + Math.min(y(Number(d.spend)), padT + ih - 4)}px`;
     tip.hidden = false;
@@ -514,7 +531,7 @@ function invoicesTable(b, { admin = false } = {}) {
       <td><b>${esc(i.number)}</b>${admin && i.issued_by !== "grns" ? `<div class="small muted">${i.issued_by === "auto" ? "Created automatically" : "Sent by creator"}${i.emailed_at ? ", emailed to you" : ""}</div>` : ""}</td><td>${fmtRange(i.period_start, i.period_end)}</td><td class="r">${money(i.total)}</td>
       <td>${fmtDate(i.issue_date) || `<span class="muted">Not yet</span>`}</td><td>${fmtDate(i.due_date)}</td><td>${pill(i)}</td>
       <td><div class="actions" style="justify-content:flex-end">
-        <a class="btn sm" href="#/invoice/${i.id}">View</a>
+        <a class="btn sm" href="#/invoice/${i.id}">View</a><button class="btn sm" data-act="pdf" data-id="${i.id}" data-number="${esc(i.number)}">PDF</button>
         ${admin && i.status === "draft" ? `<button class="btn sm primary" data-act="issue-invoice" data-id="${i.id}">Issue</button><button class="btn sm danger" data-act="delete-invoice" data-id="${i.id}">Delete</button>` : ""}
         ${admin && i.status === "issued" ? `<button class="btn sm primary" data-act="pay-invoice" data-id="${i.id}">Mark paid</button><button class="btn sm danger" data-act="void-invoice" data-id="${i.id}">Void</button>` : ""}
       </div></td></tr>`).join("")}</tbody></table></div>`;
@@ -661,6 +678,149 @@ async function renderAdminHome() {
       </div></div>
       <div class="dfoot"><button class="btn" type="button" data-act="close-dialog">Cancel</button><button class="btn primary" type="submit">Add and set terms</button></div>
     </form></dialog>`, "home");
+}
+
+// ------------------------------------------------------------------ admin: dashboard (spend, payments, creators live)
+// Monthly-equivalent creator fees for a window: usage per 30 days prorated to the days the terms were active, plus % of spend.
+function feesInWindow(agreements, spendByDate, from, to) {
+  let fees = 0;
+  for (const ag of agreements) {
+    const s = ag.start_date > from ? ag.start_date : from;
+    const e = ag.end_date && ag.end_date < to ? ag.end_date : to;
+    if (s > e) continue;
+    const days = B.daysInclusive(s, e);
+    const fee = Number(ag.usage_fee) || 0;
+    if (ag.usage_fee_period === "month") fees += (fee * days) / (ag.billing_anchor === "every_30_days" ? 30 : 30.44);
+    else if (ag.usage_fee_period === "week") fees += (fee * days) / 7;
+    fees += (B.spendBetween(spendByDate, s, e) * (Number(ag.spend_pct) || 0)) / 100;
+  }
+  return B.round2(fees);
+}
+
+async function renderAdminDashboard(range) {
+  const seq = routeSeq;
+  const today = B.todayPerth();
+  const monthStart = today.slice(0, 8) + "01";
+  const from = range === "month" ? monthStart : B.addDays(today, -(Number(range) || 30) + 1);
+  const [creators, ads, invoices, dashSet, daily, adRes] = await Promise.all([
+    sb.from("creators").select("*").order("display_name").then(must),
+    sb.from("meta_ads").select("ad_id,ad_name,label,creator_id,effective_status,thumbnail_url").not("creator_id", "is", null).then(must),
+    sb.from("invoices").select("*").neq("status", "void").then(must),
+    sb.from("settings").select("value").eq("key", "dashboard").maybeSingle().then(must),
+    sb.rpc("admin_creator_daily", { p_from: from < monthStart ? from : monthStart, p_to: today }).then(must),
+    sb.rpc("admin_ad_results", { p_from: from, p_to: today }).then(must),
+  ]);
+  const bundles = await Promise.all(creators.map((c) => loadCreatorBundle(c.id)));
+  if (seq !== routeSeq) return;
+  const budget = Number(dashSet?.value?.monthly_creator_budget) || 0;
+  const inWin = (d) => d.date >= from && d.date <= today;
+  const win = daily.filter(inWin);
+  const sum = (arr, k) => arr.reduce((t, x) => t + Number(x[k] || 0), 0);
+  const spend = sum(win, "spend"), purchases = sum(win, "purchases"), revenue = sum(win, "revenue");
+
+  // per creator
+  const rows = bundles.map((b) => {
+    const c = b.creator;
+    const mine = win.filter((d) => d.creator_id === c.id);
+    const cSpend = sum(mine, "spend"), cSales = sum(mine, "purchases"), cRev = sum(mine, "revenue");
+    const fees = feesInWindow(b.agreements, b.spendByDate, from, today);
+    const myAds = ads.filter((a) => a.creator_id === c.id);
+    const live = myAds.filter((a) => a.effective_status === "ACTIVE").length;
+    const paid = b.invoices.filter((i) => i.status === "paid").reduce((t, i) => t + Number(i.total), 0);
+    return { b, c, cSpend, cSales, cRev, fees, live, adsTotal: myAds.length, paid, np: nextPayment(b) };
+  }).sort((x, y) => y.cSpend - x.cSpend || y.live - x.live);
+  const fees = rows.reduce((t, r) => t + r.fees, 0);
+  const liveCreators = rows.filter((r) => r.live > 0).length;
+
+  // payments: overdue, due, sent, upcoming (next 30 days)
+  const horizon = B.addDays(today, 30);
+  const pay = [];
+  for (const r of rows) {
+    for (const i of r.b.invoices.filter((i) => i.status === "issued")) pay.push({ date: i.due_date, c: r.c, amount: Number(i.total), what: `Invoice ${i.number}`, kind: i.due_date < today ? "overdue" : "sent" });
+    for (const p of r.b.periods) {
+      if (p.invoice || p.settled || p.total <= 0) continue;
+      if (p.ready) pay.push({ date: p.dueDate, c: r.c, amount: p.total, what: rowLabel(p), kind: "ready" });
+      else if (p.invoiceDate <= horizon) pay.push({ date: p.invoiceDate, c: r.c, amount: p.total, what: rowLabel(p), kind: "upcoming" });
+    }
+  }
+  pay.sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : 0));
+  const owedNow = pay.filter((x) => x.kind !== "upcoming").reduce((t, x) => t + x.amount, 0);
+  const overdue = pay.filter((x) => x.kind === "overdue" || (x.kind === "ready" && x.date < today)).length;
+  const next30 = pay.filter((x) => x.kind === "upcoming").reduce((t, x) => t + x.amount, 0);
+  // this calendar month: paid + invoiced + still to come this month
+  const monthEnd = B.addDays(B.addMonths(monthStart, 1), -1);
+  const paidMonth = invoices.filter((i) => i.status === "paid" && i.paid_date >= monthStart).reduce((t, i) => t + Number(i.total), 0);
+  const issuedMonth = invoices.filter((i) => i.status === "issued" && i.issue_date >= monthStart).reduce((t, i) => t + Number(i.total), 0);
+  const restMonth = pay.filter((x) => (x.kind === "ready" || x.kind === "upcoming") && x.date >= monthStart && x.date <= monthEnd).reduce((t, x) => t + x.amount, 0);
+  const monthTotal = paidMonth + issuedMonth + restMonth;
+  const pctBudget = budget ? Math.min(100, Math.round((monthTotal / budget) * 100)) : 0;
+
+  const roas = (rev, sp) => (sp > 0 ? `${(rev / sp).toFixed(2)}x` : "–");
+  const cps = (sp, f, n) => (n > 0 ? money((sp + f) / n) : "–");
+  const kindPill = { overdue: `<span class="pill bad">Overdue</span>`, sent: `<span class="pill warn">Invoice sent</span>`, ready: `<span class="pill warn">Due, not invoiced</span>`, upcoming: `<span class="pill plain">Upcoming</span>` };
+  const ranges = [["7", "7 days"], ["30", "30 days"], ["month", "This month"], ["90", "90 days"]];
+  const liveAds = ads.filter((a) => a.effective_status === "ACTIVE").map((a) => ({ a, r: adRes[a.ad_id] ?? {}, c: creators.find((c) => c.id === a.creator_id) }))
+    .sort((x, y) => Number(y.r.spend || 0) - Number(x.r.spend || 0));
+
+  setActions({ open: (el) => { location.hash = el.dataset.href; } });
+  shell(`
+    <div class="page-head"><div><h1>Creator Dashboard</h1><p class="muted">Partnership ad spend, sales, creator payments and who's live. ${range === "month" ? "This month" : `Last ${Number(range) || 30} days`}, updated daily from Meta.</p></div>
+      <div class="seg">${ranges.map(([k, l]) => `<a href="#/admin/dashboard/${k}" class="${k === range ? "on" : ""}" style="padding:5px 12px;border-radius:999px;font-size:13px;font-weight:600;text-decoration:none;${k === range ? "background:var(--paper);box-shadow:var(--shadow);color:var(--ink)" : "color:var(--ink-faint)"}">${l}</a>`).join("")}</div></div>
+    <div class="grid tiles">
+      <div class="tile"><div class="label">Creator Ad Spend</div><div class="value">${money0(spend)}</div><div class="sub">${liveAds.length} ads live right now</div></div>
+      <div class="tile"><div class="label">Sales From Creator Ads</div><div class="value">${int(purchases)}</div><div class="sub">${money0(revenue)} revenue · ROAS ${roas(revenue, spend)}</div></div>
+      <div class="tile"><div class="label">Cost Per Sale Incl. Fees</div><div class="value">${cps(spend, fees, purchases)}</div><div class="sub">Ad spend + ${money0(fees)} creator fees (est.)</div></div>
+      <div class="tile"><div class="label">Creators Live</div><div class="value">${liveCreators} <span style="font-size:18px;color:var(--ink-faint)">of ${creators.length}</span></div><div class="sub">With at least one ad running</div></div>
+      <a class="tile ${overdue ? "hero" : ""}" href="#upcoming" style="text-decoration:none"><div class="label">Owed Now</div><div class="value">${money0(owedNow)}</div><div class="sub">${overdue ? `${overdue} overdue. ` : ""}Plus ${money0(next30)} due in the next 30 days</div></a>
+      <div class="tile"><div class="label">Creator Costs This Month</div><div class="value">${money0(monthTotal)}</div>
+        <div class="sub">${budget ? `${pctBudget}% of ${money0(budget)} budget` : "No budget set"}. ${money0(paidMonth)} paid</div>
+        ${budget ? `<div style="margin-top:10px;height:8px;border-radius:999px;background:var(--bone);overflow:hidden" role="meter" aria-valuenow="${pctBudget}" aria-valuemin="0" aria-valuemax="100" aria-label="Share of monthly budget used"><div style="width:${pctBudget}%;height:100%;background:${monthTotal > budget ? "var(--bad)" : "var(--bar)"};border-radius:999px"></div></div>` : ""}</div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><div><h2>Daily Creator Ad Spend</h2><p class="small muted">All creator partnership ads. Hover a bar for that day's sales.</p></div></div>
+      <div class="chart" id="dash-chart"></div>
+    </div>
+
+    <div class="card" id="upcoming">
+      <div class="card-head"><div><h2>Payments</h2><p class="small muted">Overdue and due now first, then the next 30 days. Click a row to open that creator's billing.</p></div></div>
+      ${pay.length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th>Creator</th><th>For</th><th class="r">Amount</th><th>Status</th></tr></thead><tbody>
+        ${pay.map((x) => `<tr class="link" data-act="open" data-href="#/admin/creator/${x.c.id}/billing"><td>${x.date === today ? "<b>Today</b>" : fmtDate(x.date)}</td><td><b>${esc(x.c.display_name)}</b></td><td class="small">${esc(x.what)}</td><td class="r"><b>${money(x.amount)}</b>${x.kind === "upcoming" ? `<div class="small muted">estimate</div>` : ""}</td><td>${kindPill[x.kind]}</td></tr>`).join("")}
+      </tbody></table></div>` : `<div class="empty">Nothing owed or due in the next 30 days.</div>`}
+    </div>
+
+    <div class="card">
+      <div class="card-head"><div><h2>By Creator</h2><p class="small muted">${range === "month" ? "This month" : `Last ${Number(range) || 30} days`}. Fees are the usage fee for the period plus their % of spend, as an estimate. Click a creator to open them.</p></div></div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Creator</th><th class="r">Live ads</th><th class="r">Spend</th><th class="r">Sales</th><th class="r">Revenue</th><th class="r">ROAS</th><th class="r">Fees (est.)</th><th class="r">Cost per sale incl. fees</th><th class="r">Paid to date</th><th>Next payment</th></tr></thead>
+        <tbody>${rows.map((r) => `<tr class="link" data-act="open" data-href="#/admin/creator/${r.c.id}">
+          <td><b>${esc(r.c.display_name)}</b>${r.c.handle ? `<div class="small muted">${esc(r.c.handle)}</div>` : ""}</td>
+          <td class="r">${r.live ? `<span class="pill good">${r.live} live</span>` : `<span class="pill plain">Not live</span>`}<div class="small muted">${r.adsTotal} total</div></td>
+          <td class="r">${money0(r.cSpend)}</td><td class="r">${int(r.cSales)}</td><td class="r">${money0(r.cRev)}</td><td class="r">${roas(r.cRev, r.cSpend)}</td>
+          <td class="r">${money0(r.fees)}</td><td class="r"><b>${cps(r.cSpend, r.fees, r.cSales)}</b></td><td class="r">${money0(r.paid)}</td>
+          <td class="small">${r.np ? `${money(r.np.amount)}<div class="muted">${r.np.estimate ? "est. " : ""}${fmtShort(r.np.due)}</div>` : `<span class="muted">None</span>`}</td></tr>`).join("")}</tbody>
+        <tfoot><tr><td>Total</td><td class="r">${liveAds.length}</td><td class="r">${money0(spend)}</td><td class="r">${int(purchases)}</td><td class="r">${money0(revenue)}</td><td class="r">${roas(revenue, spend)}</td><td class="r">${money0(fees)}</td><td class="r">${cps(spend, fees, purchases)}</td><td class="r">${money0(rows.reduce((t, r) => t + r.paid, 0))}</td><td></td></tr></tfoot>
+      </table></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><div><h2>Live Ads</h2><p class="small muted">Every creator ad running now, ${range === "month" ? "this month" : `last ${Number(range) || 30} days`}. Cost per sale here is ad spend only.</p></div></div>
+      ${liveAds.length ? `<div class="table-wrap"><table><thead><tr><th></th><th>Ad</th><th>Creator</th><th class="r">Spend</th><th class="r">Sales</th><th class="r">Revenue</th><th class="r">ROAS</th><th class="r">Cost per sale</th></tr></thead><tbody>
+        ${liveAds.map(({ a, r, c }) => `<tr><td>${a.thumbnail_url ? `<img class="thumb" src="${esc(a.thumbnail_url)}" alt="" loading="lazy">` : `<div class="thumb"></div>`}</td>
+          <td><div class="ad-name" title="${esc(a.ad_name)}">${esc(adName(a))}</div></td><td>${esc(c?.display_name ?? "")}</td>
+          <td class="r">${money0(r.spend)}</td><td class="r">${int(r.purchases)}</td><td class="r">${money0(r.revenue)}</td><td class="r">${roas(Number(r.revenue || 0), Number(r.spend || 0))}</td>
+          <td class="r">${Number(r.purchases) > 0 ? money(Number(r.spend) / Number(r.purchases)) : "–"}</td></tr>`).join("")}
+      </tbody></table></div>` : `<div class="empty">No creator ads are running right now.</div>`}
+    </div>`, "dash");
+
+  // chart: total creator spend per day in the window, with sales in the tooltip
+  const byDay = {};
+  for (const d of win) { const x = (byDay[d.date] ??= { date: d.date, spend: 0, purchases: 0, revenue: 0, impressions: 0 }); x.spend += Number(d.spend); x.purchases += Number(d.purchases); x.revenue += Number(d.revenue); }
+  const series = B.dailySeries(Object.values(byDay), from, today).map((d) => ({ purchases: 0, revenue: 0, ...d }));
+  const el = document.getElementById("dash-chart");
+  const draw = () => drawChart(el, series, { sub: (d) => `${int(d.purchases)} sales · ${money0(d.revenue)} revenue` });
+  chartRedraw = draw;
+  draw();
 }
 
 // ------------------------------------------------------------------ admin: Meta ads pool
@@ -870,7 +1030,7 @@ async function renderAdminCreator(id, tab) {
       if (b.invoices.length) throw new Error("This creator has invoices, so set their status to Ended instead of deleting.");
       if (!(await confirmDialog(`Delete ${c.display_name}? Their ads go back to the unassigned pool.`, "Delete"))) return;
       must(await sb.from("creators").delete().eq("id", id));
-      location.hash = "#/admin";
+      location.hash = "#/admin/creators";
     },
     "create-invoice": async (btn) => {
       const p = b.periods.find((x) => x.agreement.id === btn.dataset.ag && x.period.start === btn.dataset.start && x.period.end === btn.dataset.end);
@@ -975,7 +1135,7 @@ async function renderAdminCreator(id, tab) {
       <div class="card"><h2 style="margin-bottom:16px">Their Ads</h2>${creatorAdsTable(b)}</div>`;
   }
 
-  shell(`<a class="crumb" href="#/admin">← All creators</a>
+  shell(`<a class="crumb" href="#/admin/creators">← All creators</a>
     <div class="page-head"><div><h1>${esc(c.display_name)}</h1><p class="muted">${[c.handle && esc(c.handle), esc(earningsSummary(b.current))].filter(Boolean).join(" · ")}</p></div>
       <div class="actions">${creatorStatusPill(c.status)}${c.user_id ? `<span class="pill good">Login set up</span>` : `<span class="pill">No login yet</span>`}</div></div>
     <div class="tabs">${tabs.map(([k, l]) => `<a href="${base}/${k}" class="${k === tab ? "on" : ""}">${l}</a>`).join("")}</div>
@@ -1022,9 +1182,13 @@ function paidDialog(inv) {
 // ------------------------------------------------------------------ admin: settings
 async function renderAdminSettings() {
   const seq = routeSeq;
-  const [settings, admins] = await Promise.all([loadSettings(), sb.from("admins").select("*").then(must)]);
+  const [settings, admins, dashSet] = await Promise.all([loadSettings(), sb.from("admins").select("*").then(must), sb.from("settings").select("value").eq("key", "dashboard").maybeSingle().then(must)]);
   if (seq !== routeSeq) return;
   setActions({
+    "save-budget": async (f, d) => {
+      must(await sb.from("settings").upsert({ key: "dashboard", value: { ...(dashSet?.value ?? {}), monthly_creator_budget: Number(d.budget) || 0 } }));
+      toast("Budget saved", "good");
+    },
     "save-business": async (f, d) => {
       must(await sb.from("settings").upsert({ key: "business", value: d }));
       toast("Saved", "good");
@@ -1043,8 +1207,11 @@ async function renderAdminSettings() {
           ${f("name", "Trading name")}${f("legal_name", "Legal entity name")}${f("abn", "ABN")}${f("email", "Accounts email")}
           <label class="field full">Address<textarea name="address">${esc(settings.address ?? "")}</textarea></label>
           ${f("invoice_prefix", "Invoice number prefix", "e.g. GRNS-PA-")}
+          <label class="field full">Xero bills inbox email <span class="hint">optional. Every invoice PDF is also sent here, so it lands in Xero as a draft bill. Find it in Xero under Bills to pay, "Email bills to"</span><input type="email" name="xero_email" value="${esc(settings.xero_email ?? "")}" placeholder="something@bills.xero.com"></label>
         </div><div><button class="btn primary" type="submit">Save</button></div></form></div>
-      <div class="card"><h2 style="margin-bottom:16px">Admins</h2>
+      <div class="card"><h2 style="margin-bottom:6px">Monthly Creator Budget</h2><p class="small muted" style="margin-bottom:16px">Shown on the dashboard against what creators cost each month (fees, % of spend and content).</p>
+        <form class="form" data-form="save-budget"><label class="field">Budget per month (AUD)<input type="number" min="0" step="1" name="budget" value="${esc(dashSet?.value?.monthly_creator_budget ?? "")}"></label><div><button class="btn" type="submit">Save budget</button></div></form>
+        <h2 style="margin:28px 0 16px">Admins</h2>
         <ul style="margin:0 0 16px;padding-left:18px">${admins.map((a) => `<li>${esc(a.email)}</li>`).join("")}</ul>
         <form class="form" data-form="add-admin"><label class="field">Add admin by email<input type="email" name="email" required></label><div><button class="btn" type="submit">Add admin</button></div></form>
         <div id="admin-pw"></div></div>
@@ -1063,7 +1230,7 @@ async function renderInvoice(id) {
   const back = state.role === "admin" ? `#/admin/creator/${inv.creator_id}/billing` : "#/payments";
   const lines = (inv.lines ?? []).map((l) => `<tr><td><b>${esc(l.description)}</b><div class="small muted">${esc(l.detail ?? "")}</div></td><td class="r">${money(l.amount)}</td></tr>`).join("");
   app.innerHTML = `<div class="invoice-page">
-    <div class="invoice-bar"><a class="btn" href="${back}">← Back</a><button class="btn primary" data-act="print">Print or save as PDF</button></div>
+    <div class="invoice-bar"><a class="btn" href="${back}">← Back</a><div class="actions"><button class="btn" data-act="print">Print</button><button class="btn primary" data-act="pdf" data-id="${inv.id}" data-number="${esc(inv.number)}">Download PDF</button></div></div>
     <div class="invoice">
       ${inv.status === "draft" ? `<div class="stamp">DRAFT</div>` : inv.status === "paid" ? `<div class="stamp paid">PAID</div>` : inv.status === "void" ? `<div class="stamp">VOID</div>` : ""}
       <div class="inv-head">
